@@ -34,8 +34,14 @@ pub fn get_oauth_client_secret() -> String {
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const OAUTH_REDIRECT_URI: &str = "http://localhost:8045/auth/callback";
-const TARGET_CREDENTIAL: &str = "gemini:antigravity";
-const TARGET_USERNAME: &str = "antigravity";
+/// Credential store target and user name of the sign-in made with Antigravity's original OAuth
+/// client, the one this hub's own tokens come from.
+const LEGACY_SLOT: (&str, &str) = ("gemini:antigravity", "antigravity");
+/// The same for the unified session (Antigravity 2.40+). It uses another OAuth client, so a pool
+/// token stored here would stop working at its first refresh.
+const UNIFIED_SLOT: (&str, &str) = ("gemini:antigravity-unified", "antigravity-unified");
+/// Field that marks a stored sign-in as a unified session.
+const UNIFIED_FIELD: &str = "unified";
 
 /// The OS store Antigravity keeps its Google sign-in in, as named in messages.
 #[cfg(windows)]
@@ -80,17 +86,27 @@ pub struct KeyringPayload {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl KeyringPayload {
+    /// Whether this sign-in is an Antigravity 2.40+ unified session, whose refresh token this hub
+    /// cannot renew because it belongs to another OAuth client.
+    pub fn is_unified(&self) -> bool {
+        self.extra.get(UNIFIED_FIELD).and_then(serde_json::Value::as_bool) == Some(true)
+    }
+}
+
 /// Stored fields that describe the signed-in account rather than the installation; dropped when
 /// another account's token is written in their place.
 const ACCOUNT_SCOPED_FIELDS: [&str; 3] = ["user_tier", "project_id", "region"];
 
 /// Fields to keep from the `previous` stored sign-in when writing `email`'s token over it:
-/// everything Antigravity added, minus the account-scoped ones when the account changes.
+/// everything Antigravity added, minus the unified marker (a pool token never is one) and, when
+/// the account changes, the account-scoped ones.
 fn carried_fields(previous: Option<&KeyringPayload>, email: &str) -> serde_json::Map<String, serde_json::Value> {
     let Some(previous) = previous else {
         return serde_json::Map::new();
     };
     let mut extra = previous.extra.clone();
+    extra.remove(UNIFIED_FIELD);
     let same_account = previous.id_token_email.as_deref().is_some_and(|old| old.eq_ignore_ascii_case(email));
     if !same_account {
         for key in ACCOUNT_SCOPED_FIELDS {
@@ -217,17 +233,19 @@ mod system_cred {
         };
 
         unsafe {
-            let _ = CredDeleteW(target_wide.as_ptr(), 1, 0);
+            // Replaces an existing entry; deleting it first would lose it when this fails.
             let res = CredWriteW(&cred, 0);
             if res == 0 {
                 let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(8) {
+                    return Err("Windows Credential Manager is full. Remove entries you no longer need in Control Panel > Credential Manager > Windows Credentials, then try again.".into());
+                }
                 return Err(format!("CredWriteW failed: {}", err));
             }
         }
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn delete_credential(target: &str) -> Result<(), String> {
         let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
             .encode_wide()
@@ -244,17 +262,23 @@ mod system_cred {
 /// a generic password with service `gemini` and account `antigravity`.
 #[cfg(target_os = "macos")]
 mod system_cred {
-    fn service(target: &str) -> &str {
-        target.split_once(':').map_or(target, |(service, _)| service)
+    fn item(target: &str) -> (&str, &str) {
+        target.split_once(':').unwrap_or((target, super::LEGACY_SLOT.1))
     }
 
     pub fn read_credential(target: &str) -> Result<Option<String>, String> {
-        crate::keychain::read(service(target), super::TARGET_USERNAME)
+        let (service, account) = item(target);
+        crate::keychain::read(service, account)
     }
 
     pub fn write_credential(target: &str, user: &str, secret: &[u8]) -> Result<(), String> {
         let secret = std::str::from_utf8(secret).map_err(|error| error.to_string())?;
-        crate::keychain::write(service(target), user, secret)
+        crate::keychain::write(item(target).0, user, secret)
+    }
+
+    pub fn delete_credential(target: &str) -> Result<(), String> {
+        let (service, account) = item(target);
+        crate::keychain::delete(service, account)
     }
 }
 
@@ -266,46 +290,71 @@ mod system_cred {
     pub fn write_credential(_target: &str, _user: &str, _secret: &[u8]) -> Result<(), String> {
         Err(format!("switching accounts is not supported on this OS yet ({})", super::CREDENTIAL_STORE))
     }
+    pub fn delete_credential(_target: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
-/// Read the active Antigravity sign-in: the standalone app's token file (Antigravity 2.24+)
-/// when present, otherwise the IDE's entry in OS credential store.
-pub fn read_system_antigravity_credential() -> Result<Option<KeyringPayload>> {
-    if let Some(payload) = read_standalone_token_file()? {
-        return Ok(Some(payload));
-    }
-    let raw = system_cred::read_credential(TARGET_CREDENTIAL)
-        .map_err(|e| HubError::Operation(format!("Credential read failed: {}", e)))?;
+/// Credential store holding Antigravity's sign-ins; a trait so tests can stand in a full one.
+trait Vault {
+    fn read(&self, target: &str) -> std::result::Result<Option<String>, String>;
+    /// Replaces the entry in place. On failure the previous entry must still be there.
+    fn write(&self, target: &str, user: &str, secret: &[u8]) -> std::result::Result<(), String>;
+    fn delete(&self, target: &str) -> std::result::Result<(), String>;
+}
 
+/// The credential store of this OS.
+struct SystemVault;
+
+impl Vault for SystemVault {
+    fn read(&self, target: &str) -> std::result::Result<Option<String>, String> {
+        system_cred::read_credential(target)
+    }
+    fn write(&self, target: &str, user: &str, secret: &[u8]) -> std::result::Result<(), String> {
+        system_cred::write_credential(target, user, secret)
+    }
+    fn delete(&self, target: &str) -> std::result::Result<(), String> {
+        system_cred::delete_credential(target)
+    }
+}
+
+/// Read the active Antigravity sign-in: the unified session (Antigravity 2.40+) when its flag
+/// file exists, else the standalone app's token file (2.24-2.31) when present, else the
+/// `gemini:antigravity` entry in the OS credential store.
+pub fn read_system_antigravity_credential() -> Result<Option<KeyringPayload>> {
+    let flag = unified_flag_path()?;
+    if !flag.is_file() {
+        if let Some(payload) = read_standalone_token_file()? {
+            return Ok(Some(payload));
+        }
+    }
+    load_sign_in(&SystemVault, &flag)
+}
+
+fn load_sign_in(vault: &impl Vault, flag: &std::path::Path) -> Result<Option<KeyringPayload>> {
+    let unified = flag.is_file();
+    let (target, _) = if unified { UNIFIED_SLOT } else { LEGACY_SLOT };
+    let raw = vault
+        .read(target)
+        .map_err(|e| HubError::Operation(format!("Credential read failed: {}", e)))?;
     let Some(content) = raw else {
         return Ok(None);
     };
-
-    let payload: KeyringPayload = serde_json::from_str(&content)
+    let mut payload: KeyringPayload = serde_json::from_str(&content)
         .map_err(|e| HubError::Operation(format!("Credential parsing failed: {}", e)))?;
+    if unified {
+        payload.extra.insert(UNIFIED_FIELD.into(), true.into());
+    }
     Ok(Some(payload))
 }
 
-/// Write an Antigravity sign-in where both flavours read it: the standalone app's token file
-/// (only when it already exists, Antigravity 2.24-2.31) and the `gemini:antigravity` entry in
-/// the OS credential store (IDE, and the standalone app from 2.32).
-/// A failed IDE entry is only an error when the token file was not written either.
+/// Write an Antigravity sign-in where Antigravity reads it: the standalone app's token file
+/// (only when it already exists, Antigravity 2.24-2.31) and the matching slot in the OS
+/// credential store, which becomes the active one (see `store_sign_in`).
+/// A failed credential store write is only an error when the token file was not written either.
 pub fn write_system_antigravity_credential(payload: &KeyringPayload) -> Result<()> {
-    let wrote_file = write_standalone_token_file(payload)?;
-    let mut json = serde_json::to_string(payload)
-        .map_err(|e| HubError::Operation(format!("Credential serialization failed: {}", e)))?;
-    if json.len() > CREDENTIAL_BLOB_LIMIT {
-        // Windows refuses generic credentials over 2560 bytes ("not enough memory"); the
-        // id_token is the optional bulk, and Antigravity fetches a new one on refresh.
-        let mut slim = payload.clone();
-        slim.token.id_token = None;
-        json = serde_json::to_string(&slim)
-            .map_err(|e| HubError::Operation(format!("Credential serialization failed: {}", e)))?;
-    }
-
-    let stored = system_cred::write_credential(TARGET_CREDENTIAL, TARGET_USERNAME, json.as_bytes())
-        .map_err(|e| HubError::Operation(format!("Credential write failed: {}", e)));
-    match stored {
+    let wrote_file = !payload.is_unified() && write_standalone_token_file(payload)?;
+    match store_sign_in(&SystemVault, &unified_flag_path()?, payload) {
         Err(error) if wrote_file => {
             tracing::warn!(%error, "Antigravity IDE credential not updated; the standalone token file was");
             Ok(())
@@ -314,8 +363,65 @@ pub fn write_system_antigravity_credential(payload: &KeyringPayload) -> Result<(
     }
 }
 
-/// Largest blob OS credential store accepts for a generic credential.
-const CREDENTIAL_BLOB_LIMIT: usize = 2560;
+/// Makes `payload` the only Antigravity sign-in in `vault` and points the unified flag at it.
+///
+/// Windows Credential Manager has a total size limit shared by every application, so the other slot is
+/// cleared first to make room and the `id_token` (the bulk, which Antigravity 2.32+ does not
+/// store either) is left out. When the write fails, the other slot and the flag are put back, so
+/// a failed switch never signs Antigravity out.
+fn store_sign_in(vault: &impl Vault, flag: &std::path::Path, payload: &KeyringPayload) -> Result<()> {
+    let failed = |e: String| HubError::Operation(format!("Credential write failed: {e}"));
+    let mut slim = payload.clone();
+    if slim.id_token_email.is_none() {
+        slim.id_token_email = payload_identity(payload).map(|(email, _)| email);
+    }
+    slim.token.id_token = None;
+    let json = serde_json::to_string(&slim)
+        .map_err(|e| HubError::Operation(format!("Credential serialization failed: {}", e)))?;
+
+    let ((target, user), (other_target, other_user)) = if payload.is_unified() {
+        (UNIFIED_SLOT, LEGACY_SLOT)
+    } else {
+        (LEGACY_SLOT, UNIFIED_SLOT)
+    };
+    let was_unified = flag.is_file();
+    let displaced = vault.read(other_target).map_err(failed)?;
+    set_unified_flag(flag, payload.is_unified())?;
+    if displaced.is_some() {
+        vault.delete(other_target).map_err(failed)?;
+    }
+    if let Err(error) = vault.write(target, user, json.as_bytes()) {
+        if let Some(raw) = displaced {
+            if let Err(restore) = vault.write(other_target, other_user, raw.as_bytes()) {
+                tracing::error!(%restore, "previous Antigravity sign-in could not be restored");
+            }
+        }
+        set_unified_flag(flag, was_unified)?;
+        return Err(failed(error));
+    }
+    Ok(())
+}
+
+/// Creates or removes the flag file that tells Antigravity 2.40+ which slot is active.
+fn set_unified_flag(flag: &std::path::Path, unified: bool) -> Result<()> {
+    if unified == flag.is_file() {
+        return Ok(());
+    }
+    if unified {
+        std::fs::write(flag, "")?;
+    } else {
+        std::fs::remove_file(flag)?;
+    }
+    Ok(())
+}
+
+/// Empty file Antigravity 2.40+ keeps while a unified session is signed in. Without it the
+/// language server reads the legacy slot.
+fn unified_flag_path() -> Result<std::path::PathBuf> {
+    gemini_home()
+        .map(|dir| dir.join("antigravity-unified-session"))
+        .ok_or_else(|| HubError::Operation("The user profile folder is unknown.".into()))
+}
 
 /// `~/.gemini`, where the standalone Antigravity app (2.24+) keeps its data and sign-in.
 fn gemini_home() -> Option<std::path::PathBuf> {
@@ -1502,10 +1608,15 @@ pub fn kill_antigravity_language_servers() -> usize {
     killed
 }
 
-/// Capture current account from the OS credential store, UserInfo, and Google CloudCode APIs
+/// Capture current account from the OS credential store, UserInfo, and Google CloudCode APIs.
+/// Refuses unified sessions (Antigravity 2.40+): the hub cannot renew their token, and saving it
+/// would replace a working one in the pool.
 pub fn capture_current_account(database: &Mutex<Database>) -> Result<AntigravityAccount> {
     let cred = read_system_antigravity_credential()?
         .ok_or_else(|| HubError::Operation("No Antigravity sign-in found on this computer. Please sign in to Antigravity first.".into()))?;
+    if cred.is_unified() {
+        return Err(HubError::Operation("This Antigravity version's sign-in cannot be captured. Use Sign in with Google in AI Usage Hub to add the account.".into()));
+    }
 
     let now = Utc::now().timestamp();
     let mut details = cred.token.clone();
@@ -1912,6 +2023,96 @@ mod tests {
     }
 
     use super::*;
+
+    /// In-memory Credential Manager with a total capacity, like the real one.
+    struct SmallVault {
+        capacity: usize,
+        entries: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    }
+
+    impl Vault for SmallVault {
+        fn read(&self, target: &str) -> std::result::Result<Option<String>, String> {
+            Ok(self.entries.borrow().get(target).cloned())
+        }
+        fn write(&self, target: &str, _user: &str, secret: &[u8]) -> std::result::Result<(), String> {
+            let mut entries = self.entries.borrow_mut();
+            let others: usize = entries.iter().filter(|(key, _)| *key != target).map(|(_, value)| value.len()).sum();
+            if others + secret.len() > self.capacity {
+                return Err("full".into());
+            }
+            entries.insert(target.into(), String::from_utf8(secret.to_vec()).unwrap());
+            Ok(())
+        }
+        fn delete(&self, target: &str) -> std::result::Result<(), String> {
+            self.entries.borrow_mut().remove(target);
+            Ok(())
+        }
+    }
+
+    // Shape Antigravity 2.40 writes to `gemini:antigravity-unified`.
+    const UNIFIED_240: &str = r#"{"token":{"access_token":"u","token_type":"Bearer","refresh_token":"ur","expiry":"2026-12-13T21:09:09+03:00"},"auth_method":"consumer","unified":true,"id_token_email":"old@example.com","writer_id":"w1"}"#;
+
+    fn pool_sign_in(previous: &KeyringPayload) -> KeyringPayload {
+        KeyringPayload {
+            token: KeyringTokenDetails {
+                access_token: "hub".into(), token_type: "Bearer".into(), refresh_token: "hub-r".into(),
+                expiry: "2026-12-13T22:00:00Z".into(), id_token: Some("x".repeat(1200)), project_id: None,
+            },
+            auth_method: "consumer".into(),
+            id_token_email: Some("new@example.com".into()),
+            extra: carried_fields(Some(previous), "new@example.com"),
+        }
+    }
+
+    #[test]
+    fn switching_from_a_unified_session_moves_to_the_legacy_slot_and_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let flag = directory.path().join("antigravity-unified-session");
+        std::fs::write(&flag, "").unwrap();
+        // Room for one sign-in only, as on a PC whose Credential Manager is full.
+        let vault = SmallVault { capacity: UNIFIED_240.len() + 60, entries: Default::default() };
+        vault.write(UNIFIED_SLOT.0, UNIFIED_SLOT.1, UNIFIED_240.as_bytes()).unwrap();
+
+        let previous = load_sign_in(&vault, &flag).unwrap().unwrap();
+        assert!(previous.is_unified());
+        let next = pool_sign_in(&previous);
+        assert!(!next.is_unified(), "a pool token belongs to the legacy OAuth client");
+
+        store_sign_in(&vault, &flag, &next).unwrap();
+        assert!(!flag.exists());
+        assert!(vault.read(UNIFIED_SLOT.0).unwrap().is_none());
+        let stored = load_sign_in(&vault, &flag).unwrap().unwrap();
+        assert_eq!(stored.id_token_email.as_deref(), Some("new@example.com"));
+        assert_eq!(stored.token.refresh_token, "hub-r");
+        assert!(stored.token.id_token.is_none(), "the id_token would not fit and is not needed");
+
+        // Rolling back puts the unified session where it was.
+        store_sign_in(&vault, &flag, &previous).unwrap();
+        assert!(flag.exists());
+        assert!(vault.read(LEGACY_SLOT.0).unwrap().is_none());
+        assert_eq!(load_sign_in(&vault, &flag).unwrap().unwrap().token.refresh_token, "ur");
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_current_sign_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let flag = directory.path().join("antigravity-unified-session");
+        let mut next = pool_sign_in(&KeyringPayload::default());
+        next.token.access_token = "x".repeat(2000);
+
+        let legacy = SmallVault { capacity: 600, entries: Default::default() };
+        legacy.write(LEGACY_SLOT.0, LEGACY_SLOT.1, b"current").unwrap();
+        assert!(store_sign_in(&legacy, &flag, &next).is_err());
+        assert_eq!(legacy.read(LEGACY_SLOT.0).unwrap().as_deref(), Some("current"));
+        assert!(!flag.exists());
+
+        std::fs::write(&flag, "").unwrap();
+        let unified = SmallVault { capacity: 600, entries: Default::default() };
+        unified.write(UNIFIED_SLOT.0, UNIFIED_SLOT.1, UNIFIED_240.as_bytes()).unwrap();
+        assert!(store_sign_in(&unified, &flag, &next).is_err());
+        assert_eq!(unified.read(UNIFIED_SLOT.0).unwrap().as_deref(), Some(UNIFIED_240));
+        assert!(flag.exists());
+    }
 
     #[test]
     fn standalone_token_file_round_trips_and_keeps_unknown_fields() {

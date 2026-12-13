@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, path::{Path, PathBuf}, time::Duration};
 
 use chrono::{DateTime, Utc};
 use reqwest::blocking::Client;
@@ -23,6 +23,15 @@ const QUOTA_UNIT: &str = "% remaining";
 #[derive(Debug)]
 struct LocalSession {
     port: u16,
+    csrf_token: String,
+}
+
+/// `~/.gemini/antigravity/daemon/hub_<port>.json`, written by each language server at start.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HubDiscovery {
+    pid: u32,
+    https_port: u16,
     csrf_token: String,
 }
 
@@ -379,6 +388,8 @@ fn to_usage(group: &QuotaGroup, bucket: &QuotaBucket, now: i64) -> UsageValue {
     }
 }
 
+/// Locates the running language server: by its discovery file (recent versions no longer pass the
+/// CSRF token on the command line), else by its command line and log (older versions).
 fn find_antigravity_session() -> Option<LocalSession> {
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -389,10 +400,10 @@ fn find_antigravity_session() -> Option<LocalSession> {
             .with_cmd(sysinfo::UpdateKind::Always),
     );
 
-    let (pid, csrf_token) = system
+    let servers = system
         .processes()
-        .iter()
-        .find_map(|(pid, process)| {
+        .values()
+        .filter(|process| {
             let name_lower = process.name().to_string_lossy().to_ascii_lowercase();
             let executable = process
                 .exe()
@@ -401,13 +412,20 @@ fn find_antigravity_session() -> Option<LocalSession> {
             let is_ls = name_lower.starts_with("language_server");
             let is_antigravity = executable.contains("antigravity")
                 || process.cmd().iter().any(|c| c.to_string_lossy().to_ascii_lowercase().contains("antigravity"));
-            if !is_ls || !is_antigravity {
-                return None;
-            }
-            command_value(process.cmd(), "--csrf_token")
-                .filter(|value| valid_csrf_token(value))
-                .map(|token| (pid.as_u32(), token))
-        })?;
+            is_ls && is_antigravity
+        })
+        .collect::<Vec<_>>();
+
+    let pids = servers.iter().map(|process| process.pid().as_u32()).collect::<Vec<_>>();
+    if let Some(session) = crate::platform::home_dir().and_then(|home| session_from_daemon(&home.join(".gemini/antigravity/daemon"), &pids)) {
+        return Some(session);
+    }
+
+    let (pid, csrf_token) = servers.iter().find_map(|process| {
+        command_value(process.cmd(), "--csrf_token")
+            .filter(|value| valid_csrf_token(value))
+            .map(|token| (process.pid().as_u32(), token))
+    })?;
     if let Some(port) = antigravity_log_candidates()
         .into_iter()
         .find_map(|path| https_port_from_log(&path))
@@ -459,6 +477,21 @@ fn ports_from_lsof(output: &str) -> Vec<u16> {
         }
     }
     ports
+}
+
+/// Newest discovery file in `directory` that belongs to one of the running servers `pids`; files
+/// of ended servers are never cleaned up, so a file alone does not mean a live port.
+fn session_from_daemon(directory: &Path, pids: &[u32]) -> Option<LocalSession> {
+    fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let found: HubDiscovery = serde_json::from_str(&fs::read_to_string(entry.path()).ok()?).ok()?;
+            let usable = pids.contains(&found.pid) && valid_csrf_token(&found.csrf_token);
+            usable.then(|| (entry.metadata().and_then(|meta| meta.modified()).ok(), found))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, found)| LocalSession { port: found.https_port, csrf_token: found.csrf_token })
 }
 
 fn command_value(parts: &[std::ffi::OsString], flag: &str) -> Option<String> {
@@ -530,6 +563,19 @@ fn operation(error: impl std::fmt::Display) -> HubError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_server_is_found_through_its_discovery_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| fs::write(directory.path().join(name), body).unwrap();
+        // Files of ended servers stay behind; only the one of a running process counts.
+        write("hub_100.json", r#"{"pid":7,"httpsPort":99,"httpPort":100,"lsVersion":"2.39.0","csrfToken":"dead-dead-0123456789"}"#);
+        write("hub_200.json", r#"{"pid":8,"httpsPort":199,"httpPort":200,"lsVersion":"2.40.0","csrfToken":"live-live-0123456789"}"#);
+        write("hub_300.json", "not json");
+        let found = session_from_daemon(directory.path(), &[8]).unwrap();
+        assert_eq!((found.port, found.csrf_token.as_str()), (199, "live-live-0123456789"));
+        assert!(session_from_daemon(directory.path(), &[9]).is_none());
+    }
 
     #[test]
     fn quota_fraction_becomes_remaining_percent() {

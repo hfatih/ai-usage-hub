@@ -46,6 +46,23 @@ mod cli {
         ))
     }
 
+    /// Removes a generic password; one that does not exist counts as removed.
+    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+        let output = Command::new(SECURITY)
+            .args(["delete-generic-password", "-s", service, "-a", account])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("could not run {SECURITY}: {error}"))?;
+        if output.status.success() || output.status.code() == Some(ITEM_NOT_FOUND) {
+            return Ok(());
+        }
+        Err(format!(
+            "Keychain delete failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+
     /// Creates or replaces a generic password, then reads it back to confirm the write.
     pub fn write(service: &str, account: &str, secret: &str) -> Result<(), String> {
         let command = super::add_command(service, account, secret)?;
@@ -77,7 +94,7 @@ mod cli {
 }
 
 #[cfg(target_os = "macos")]
-pub use cli::{read, write};
+pub use cli::{delete, read, write};
 
 /// Turns what `find-generic-password -w` printed back into the stored secret.
 fn decode(value: &str) -> Result<String, String> {
