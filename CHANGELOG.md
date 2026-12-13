@@ -3,7 +3,19 @@
 All public releases are listed here. Version numbers follow the app's package,
 Rust crate, and Tauri bundle versions together.
 
-## [Unreleased]
+## [0.2.4] - 2026-12-13
+
+Antigravity 2.40 account switching:
+
+- A switch could fail and sign Antigravity out when Windows Credential Manager
+  was full. The saved sign-in is now replaced in place, takes about a third of
+  the space, and the previous session is restored when the new one cannot be
+  saved. A full Credential Manager is named in the error message.
+- Switching works again for accounts signed in through Antigravity 2.40, which
+  keeps its session in a new place. Such a session cannot be captured into the
+  pool; add the account with **Sign in with Google** in the app instead.
+- Live usage and the check after a switch find the language server of recent
+  Antigravity versions again.
 
 New:
 
@@ -70,7 +82,8 @@ Bug fixes from a full review of the codebase:
 - The dashboard no longer flashes its loading skeleton on every background
   update. Unsaved edits on the Settings page are no longer reset once a
   minute.
-## [Unreleased] - macOS port (`macos` branch)
+
+### macOS port (source only; this release has no macOS installer)
 
 - Bring the `macos` branch up to 0.2.3 and port the Windows-only parts:
   data, log and Claude/Antigravity paths under `~/Library`; app detection and
