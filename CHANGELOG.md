@@ -3,6 +3,13 @@
 All public releases are listed here. Version numbers follow the app's package,
 Rust crate, and Tauri bundle versions together.
 
+## [0.2.5] - 2026-12-13
+
+- Switching Antigravity accounts no longer leaves the old language server's
+  helper processes running. With Antigravity 2.40 each switch left six of them,
+  about 1.5 GB of memory. Helpers left by earlier switches are ended too;
+  commands started by an agent are not touched.
+
 ## [0.2.4] - 2026-12-13
 
 Antigravity 2.40 account switching:

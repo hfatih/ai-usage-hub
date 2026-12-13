@@ -1574,8 +1574,19 @@ fn usage_from_quota_response(summary: CloudCodeQuotaResponse, now: i64) -> Vec<U
     values
 }
 
+/// Whether a command line belongs to a sidecar, a helper the language server starts with
+/// Antigravity's own Node loader (on Windows as `cmd.exe /c` plus the helper itself).
+/// Commands an agent runs are children of the same server but never carry the loader.
+fn is_antigravity_sidecar(command_line: &str) -> bool {
+    command_line.split_whitespace().any(|arg| {
+        arg.starts_with("--import=") && arg.contains("/antigravity/") && arg.contains("/sidecar_sdk/")
+    })
+}
+
 /// Hot-switch: terminates language_server processes so Antigravity IDE restarts them
-/// with the new account without closing the editor window.
+/// with the new account without closing the editor window. The new server starts its own sidecars
+/// and the old ones do not notice that theirs is gone, so they are ended too, along with any left
+/// by an earlier switch. Returns the number of language servers stopped.
 pub fn kill_antigravity_language_servers() -> usize {
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -1603,6 +1614,13 @@ pub fn kill_antigravity_language_servers() -> usize {
             if process.kill() {
                 killed += 1;
             }
+        }
+    }
+    // After the servers, which would restart a sidecar that ends.
+    for process in system.processes().values() {
+        let command_line = process.cmd().iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        if is_antigravity_sidecar(&command_line) {
+            process.kill();
         }
     }
     killed
@@ -2062,6 +2080,17 @@ mod tests {
             id_token_email: Some("new@example.com".into()),
             extra: carried_fields(Some(previous), "new@example.com"),
         }
+    }
+
+    #[test]
+    fn only_the_sidecar_loader_marks_a_sidecar() {
+        let loader = "--import=file:///C:/Users/a/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js";
+        assert!(is_antigravity_sidecar(&format!("C:\\Programs\\Antigravity\\Antigravity.exe {loader} dist/server.cjs")));
+        assert!(is_antigravity_sidecar(&format!("cmd.exe /c \"\"agy-node.cmd\" {loader} main.mjs\"")));
+        // The app itself, an agent's dev server and someone reading the loader file stay alive.
+        assert!(!is_antigravity_sidecar("C:\\Programs\\Antigravity\\Antigravity.exe"));
+        assert!(!is_antigravity_sidecar("node C:/Users/a/.gemini/antigravity/scratch/site/server.js"));
+        assert!(!is_antigravity_sidecar("notepad C:/Users/a/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js"));
     }
 
     #[test]
