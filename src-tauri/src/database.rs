@@ -587,7 +587,7 @@ impl Database {
 
     pub fn notifications(&self, limit: usize) -> Result<Vec<ActivityEvent>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, event_type, title, detail, severity, created_at FROM activity_events WHERE event_type LIKE 'usage_%' OR event_type = 'provider_error' OR event_type = 'google_subscription_expiry' ORDER BY created_at DESC LIMIT ?1",
+            "SELECT id, event_type, title, detail, severity, created_at FROM activity_events WHERE event_type LIKE 'usage_%' OR event_type = 'provider_error' OR event_type = 'google_subscription_expiry' ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit as i64], activity_from_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1158,6 +1158,18 @@ fn seed_applications() -> Vec<ApplicationDefinition> {
 
 #[cfg(test)]
 mod tests {
+    /// The monitor takes the newest id from `notifications(1)` and raises a toast for every later
+    /// id in `notifications(3)`, so the list must be in id order or an old alert is raised forever.
+    #[test]
+    fn newest_alert_id_covers_alerts_of_the_same_second_and_late_readings() {
+        let database = super::Database::memory().unwrap();
+        for created_at in [100, 100, 95] {
+            database.record_activity_event("usage_warning", None, "t", None, crate::models::Severity::Warning, created_at).unwrap();
+            let newest = database.notifications(1).unwrap()[0].id;
+            assert!(database.notifications(3).unwrap().iter().all(|alert| alert.id <= newest), "created_at {created_at}");
+        }
+    }
+
     #[test]
     fn pool_switch_events_record_without_an_accounts_row_and_argon_survives_a_resave() {
         use crate::models::{AntigravityAccount, AntigravityQuotaDetails, Severity};

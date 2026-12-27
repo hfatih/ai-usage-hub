@@ -3,6 +3,13 @@
 All public releases are listed here. Version numbers follow the app's package,
 Rust crate, and Tauri bundle versions together.
 
+## [0.2.6] - 2026-12-27
+
+- A usage alert is shown once. When two alerts were recorded in the same
+  second, one of them came back as a Windows notification every five seconds
+  until the next alert. Each of those also made Windows write about 20 MB to
+  the disk.
+
 ## [0.2.5] - 2026-12-13
 
 - Switching Antigravity accounts no longer leaves the old language server's
