@@ -10,10 +10,13 @@ mod opencode;
 use std::{
     collections::HashMap,
     fs,
+    io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant, UNIX_EPOCH},
 };
+
+use serde_json::Value;
 
 use crate::models::{ConnectionStatus, ProviderCapabilities, ProviderSummary, UsageValue};
 
@@ -41,6 +44,49 @@ pub(super) fn recent_jsonl_files(root: &Path, cutoff: i64) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+/// Passes every JSON line written to `files` since the last call to `apply`, together with that
+/// file's own state. `logs` keeps the read position and state of each file between calls: session
+/// logs reach gigabytes and are refreshed all day, so a line is read only once.
+///
+/// A file missing from `files` is forgotten, and one that became shorter is read again from the
+/// start. A last line that is still being written is left for the next call.
+// ponytail: a log rewritten in place without becoming shorter keeps its old state until a restart.
+pub(super) fn read_appended<S: Default>(
+    logs: &mut HashMap<PathBuf, (u64, S)>,
+    files: Vec<PathBuf>,
+    mut apply: impl FnMut(&mut S, &Value),
+) {
+    logs.retain(|path, _| files.contains(path));
+    for path in files {
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
+            continue;
+        };
+        let (position, state) = logs.entry(path).or_default();
+        if length < *position {
+            (*position, *state) = Default::default();
+        }
+        if length == *position || file.seek(SeekFrom::Start(*position)).is_err() {
+            continue;
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut line), Ok(1..)) {
+            let value = serde_json::from_slice(&line).ok();
+            if value.is_none() && !line.ends_with(b"\n") {
+                break;
+            }
+            *position += line.len() as u64;
+            if let Some(value) = value {
+                apply(state, &value);
+            }
+            line.clear();
+        }
+    }
 }
 
 pub trait ProviderAdapter: Send + Sync {
@@ -336,5 +382,34 @@ fn replace_with_live(
     };
     if let Some(slot) = summaries.iter_mut().find(|provider| provider.id == id) {
         *slot = live;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_logs_are_read_once_and_followed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("session.jsonl");
+        let mut logs = HashMap::new();
+        let mut pass = |text: &str, files: Vec<PathBuf>| {
+            fs::write(&path, text).unwrap();
+            read_appended(&mut logs, files, |seen: &mut Vec<i64>, value| {
+                seen.push(value["n"].as_i64().unwrap())
+            });
+            logs.get(&path).map(|(_, seen)| seen.clone())
+        };
+        let file = || vec![path.clone()];
+
+        assert_eq!(pass("{\"n\":1}\nnot json\n{\"n\":2}\n", file()), Some(vec![1, 2]));
+        // The part already read is changed here, so reading it again would show up as 9.
+        let read = "{\"n\":9}\nnot json\n{\"n\":9}\n";
+        assert_eq!(pass(&format!("{read}{{\"n\":3}}\n{{\"n\""), file()), Some(vec![1, 2, 3]));
+        assert_eq!(pass(&format!("{read}{{\"n\":3}}\n{{\"n\":4}}"), file()), Some(vec![1, 2, 3, 4]));
+        assert_eq!(pass(&format!("{read}{{\"n\":3}}\n{{\"n\":4}}\n"), file()), Some(vec![1, 2, 3, 4]));
+        assert_eq!(pass("{\"n\":7}\n", file()), Some(vec![7]));
+        assert_eq!(pass("{\"n\":7}\n", vec![]), None);
     }
 }

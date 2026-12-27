@@ -1,5 +1,7 @@
 # Bug fix history
 
+- 2026-12-27: Every provider refresh (once a minute) parsed all Claude and Codex session logs of the last day from the first byte, about 3.5 GB and 9 seconds per refresh on a PC with long sessions (now 0.7 seconds with the same totals). `providers::read_appended` now keeps the read position and per-file state between refreshes and parses only the lines added since; a log that became shorter is read again. Messages and Codex steps carry their time, so the 24-hour window still moves.
+
 - 2026-12-27: The same usage alert was raised as a desktop toast every 5 seconds. `show_new_alerts` compares ids, but `Database::notifications` sorted by `created_at`, so with two alerts of the same second (or one carrying an older `retrieved_at`) the newest id was missed and that alert looked new on every pass. Each toast also makes Windows' WpnUserService write about 21 MB. The list is now in id order.
 
 - 2026-12-13: Every Antigravity account switch left the old language server's sidecars running (Antigravity 2.40: 6 helpers, about 1.5 GB per switch). Only `language_server` was ended, and sidecars do not exit with their parent. `kill_antigravity_language_servers` now also ends every process started with `--import=.../antigravity/.../sidecar_sdk/register_loader.js`, after the servers. The whole process tree is deliberately not ended, because commands an agent runs (dev servers, builds) are children of the same server.

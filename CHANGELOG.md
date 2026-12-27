@@ -3,6 +3,13 @@
 All public releases are listed here. Version numbers follow the app's package,
 Rust crate, and Tauri bundle versions together.
 
+## [0.2.7] - 2026-12-27
+
+- Token counts from Claude and Codex session logs read only the lines added
+  since the last refresh. Every log of the last day was read from the start
+  once a minute, several gigabytes each time on a PC with long sessions. The
+  logs are now read in full once, when the hub starts.
+
 ## [0.2.6] - 2026-12-27
 
 - A usage alert is shown once. When two alerts were recorded in the same

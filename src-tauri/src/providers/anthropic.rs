@@ -1,9 +1,9 @@
 use std::{
     collections::HashMap,
     env, fs,
-    io::{BufRead, BufReader},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{LazyLock, Mutex},
 };
 
 use chrono::{DateTime, Utc};
@@ -298,60 +298,67 @@ fn inferred_resets(
     (five_hour, weekly)
 }
 
+/// Claude messages of the last day, by id as `(time, tokens)`, and how far each log was read.
+#[derive(Default)]
+struct ClaudeTokens {
+    logs: HashMap<PathBuf, (u64, ())>,
+    messages: HashMap<String, (i64, i64)>,
+}
+
+static CLAUDE_TOKENS: LazyLock<Mutex<ClaudeTokens>> = LazyLock::new(Default::default);
+
 fn recent_claude_tokens(now: i64) -> i64 {
     let Some(home) = crate::platform::home_dir() else {
         return 0;
     };
-    let cutoff = now.saturating_sub(86_400);
-    let mut messages = HashMap::new();
-    super::recent_jsonl_files(&home.join(".claude/projects"), cutoff)
-        .into_iter()
-        .filter_map(|path| fs::File::open(path).ok())
-        .map(BufReader::new)
-        .for_each(|reader| collect_claude_tokens(reader, cutoff, &mut messages));
-    messages.values().map(|(_, tokens)| tokens).sum()
+    let Ok(mut tokens) = CLAUDE_TOKENS.lock() else {
+        return 0;
+    };
+    tokens.since(&home.join(".claude/projects"), now.saturating_sub(86_400))
 }
 
-fn collect_claude_tokens(
-    reader: impl BufRead,
-    cutoff: i64,
-    messages: &mut HashMap<String, (i64, i64)>,
-) {
-    for value in reader
-        .lines()
-        .map_while(|line| line.ok())
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+impl ClaudeTokens {
+    fn since(&mut self, root: &Path, cutoff: i64) -> i64 {
+        let Self { logs, messages } = self;
+        messages.retain(|_, (timestamp, _)| *timestamp >= cutoff);
+        let files = super::recent_jsonl_files(root, cutoff);
+        super::read_appended(logs, files, |_, value| {
+            collect_claude_tokens(value, cutoff, messages)
+        });
+        messages.values().map(|(_, tokens)| tokens).sum()
+    }
+}
+
+fn collect_claude_tokens(value: &Value, cutoff: i64, messages: &mut HashMap<String, (i64, i64)>) {
+    let Some(timestamp) = value
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.timestamp())
+        .filter(|timestamp| *timestamp >= cutoff)
+    else {
+        return;
+    };
+    let Some(message_id) = value.pointer("/message/id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(usage) = value.pointer("/message/usage") else {
+        return;
+    };
+    let tokens = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .into_iter()
+    .filter_map(|field| usage.get(field).and_then(Value::as_i64))
+    .sum::<i64>();
+    if messages
+        .get(message_id)
+        .is_none_or(|(recorded_at, _)| timestamp >= *recorded_at)
     {
-        let Some(timestamp) = value
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.timestamp())
-            .filter(|timestamp| *timestamp >= cutoff)
-        else {
-            continue;
-        };
-        let Some(message_id) = value.pointer("/message/id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(usage) = value.pointer("/message/usage") else {
-            continue;
-        };
-        let tokens = [
-            "input_tokens",
-            "cache_creation_input_tokens",
-            "cache_read_input_tokens",
-            "output_tokens",
-        ]
-        .into_iter()
-        .filter_map(|field| usage.get(field).and_then(Value::as_i64))
-        .sum::<i64>();
-        if messages
-            .get(message_id)
-            .is_none_or(|(recorded_at, _)| timestamp >= *recorded_at)
-        {
-            messages.insert(message_id.into(), (timestamp, tokens));
-        }
+        messages.insert(message_id.into(), (timestamp, tokens));
     }
 }
 
@@ -603,12 +610,20 @@ mod tests {
         let data = br#"{"timestamp":"2026-09-18T00:00:01Z","message":{"id":"one","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":40}}}
 {"timestamp":"2026-09-18T00:00:02Z","message":{"id":"one","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":45}}}
 {"timestamp":"2026-09-18T00:00:03Z","message":{"id":"two","usage":{"input_tokens":1,"output_tokens":9}}}"#;
-        let mut messages = HashMap::new();
-        collect_claude_tokens(&data[..], 1_789_689_600, &mut messages);
-        assert_eq!(
-            messages.values().map(|(_, tokens)| tokens).sum::<i64>(),
-            115
-        );
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("session.jsonl");
+        let mut tokens = ClaudeTokens::default();
+        fs::write(&log, data).unwrap();
+        assert_eq!(tokens.since(folder.path(), 1_789_689_600), 115);
+
+        // Later lines are added to what was read before, and messages older than a day drop out.
+        let mut text = vec![b' '; data.len()];
+        text.extend_from_slice(br#"
+{"timestamp":"2026-09-18T00:00:04Z","message":{"id":"two","usage":{"input_tokens":1,"output_tokens":19}}}
+"#);
+        fs::write(&log, text).unwrap();
+        assert_eq!(tokens.since(folder.path(), 1_789_689_600), 125);
+        assert_eq!(tokens.since(folder.path(), 1_789_689_603), 20);
     }
 
     #[test]

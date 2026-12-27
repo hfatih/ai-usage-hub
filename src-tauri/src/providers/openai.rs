@@ -4,7 +4,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        mpsc::{self, Receiver},
+        LazyLock, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -208,44 +211,54 @@ fn to_usage(window: &RateLimitWindow, fallback: &str, now: i64) -> UsageValue {
     }
 }
 
+/// What was read from one Codex session: its latest running total and the `(time, tokens)` steps
+/// of the last day that led to it.
+#[derive(Default)]
+struct CodexSession {
+    total: i64,
+    steps: Vec<(i64, i64)>,
+}
+
+type CodexSessions = HashMap<PathBuf, (u64, CodexSession)>;
+
+static CODEX_SESSIONS: LazyLock<Mutex<CodexSessions>> = LazyLock::new(Default::default);
+
 fn recent_codex_tokens(now: i64) -> i64 {
     let Some(home) = crate::platform::home_dir() else {
         return 0;
     };
-    let cutoff = now.saturating_sub(86_400);
-    super::recent_jsonl_files(&home.join(".codex/sessions"), cutoff)
-        .into_iter()
-        .filter_map(|path| fs::File::open(path).ok())
-        .map(BufReader::new)
-        .map(|reader| tokens_from_codex_session(reader, cutoff))
-        .sum()
+    let Ok(mut sessions) = CODEX_SESSIONS.lock() else {
+        return 0;
+    };
+    codex_tokens_since(&mut sessions, &home.join(".codex/sessions"), now.saturating_sub(86_400))
 }
 
-fn tokens_from_codex_session(reader: impl BufRead, cutoff: i64) -> i64 {
-    let mut previous = 0;
-    let mut recent = 0;
-    for value in reader
-        .lines()
-        .map_while(|line| line.ok())
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-    {
+fn codex_tokens_since(sessions: &mut CodexSessions, root: &Path, cutoff: i64) -> i64 {
+    let files = super::recent_jsonl_files(root, cutoff);
+    super::read_appended(sessions, files, |session: &mut CodexSession, value| {
         let Some(total) = value
             .pointer("/payload/info/total_token_usage/total_tokens")
             .and_then(Value::as_i64)
         else {
-            continue;
+            return;
         };
         let timestamp = value
             .get("timestamp")
             .and_then(Value::as_str)
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .map(|value| value.timestamp());
-        if timestamp.is_some_and(|timestamp| timestamp >= cutoff) {
-            recent += (total - previous).max(0);
+        if let Some(timestamp) = timestamp.filter(|timestamp| *timestamp >= cutoff) {
+            session.steps.push((timestamp, (total - session.total).max(0)));
         }
-        previous = total;
-    }
-    recent
+        session.total = total;
+    });
+    sessions
+        .values_mut()
+        .map(|(_, session)| {
+            session.steps.retain(|(timestamp, _)| *timestamp >= cutoff);
+            session.steps.iter().map(|(_, tokens)| tokens).sum::<i64>()
+        })
+        .sum()
 }
 
 fn window_label(duration: Option<i64>, fallback: &str) -> String {
@@ -480,7 +493,20 @@ mod tests {
         let data = br#"{"timestamp":"2026-09-17T23:00:00Z","payload":{"info":{"total_token_usage":{"total_tokens":120}}}}
 {"timestamp":"2026-09-18T00:00:00Z","payload":{"info":{"total_token_usage":{"total_tokens":245}}}}
 {"timestamp":"2026-09-18T00:00:01Z","payload":{"info":{"total_token_usage":{"total_tokens":245}}}}"#;
-        assert_eq!(tokens_from_codex_session(&data[..], 1_789_689_600), 125);
+        let folder = tempfile::tempdir().unwrap();
+        let log = folder.path().join("session.jsonl");
+        let mut sessions = CodexSessions::new();
+        std::fs::write(&log, data).unwrap();
+        assert_eq!(codex_tokens_since(&mut sessions, folder.path(), 1_789_689_600), 125);
+
+        // The running total carries over to lines added later, and steps older than a day drop out.
+        let mut text = vec![b' '; data.len()];
+        text.extend_from_slice(br#"
+{"timestamp":"2026-09-18T00:00:04Z","payload":{"info":{"total_token_usage":{"total_tokens":300}}}}
+"#);
+        std::fs::write(&log, text).unwrap();
+        assert_eq!(codex_tokens_since(&mut sessions, folder.path(), 1_789_689_600), 180);
+        assert_eq!(codex_tokens_since(&mut sessions, folder.path(), 1_789_689_602), 55);
     }
 
     #[test]
