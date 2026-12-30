@@ -133,6 +133,7 @@ fn parse_model_catalog(body: &Value) -> Vec<ProxyModel> {
     };
     models
         .iter()
+        .filter(|(id, _)| !crate::antigravity::retired_model(id))
         .map(|(id, info)| {
             let quota = info.get("quotaInfo");
             ProxyModel {
@@ -447,10 +448,6 @@ fn handle_proxy_connection(stream: &mut TcpStream, state: &HubState) -> Result<(
                 ("gemini-2.5-pro", "google"),
                 ("gemini-2.5-flash", "google"),
                 ("gemini-2.0-flash", "google"),
-                ("gpt-4o", "openai"),
-                ("gpt-4o-mini", "openai"),
-                ("o1", "openai"),
-                ("o3-mini", "openai"),
             ] {
                 if !data.iter().any(|model| model["id"] == id) {
                     data.push(json!({"id": id, "object": "model", "owned_by": owner}));
@@ -561,7 +558,7 @@ pub fn resolve_upstream_model(input_model: &str) -> String {
 }
 
 /// Maps a client-side model name to an upstream id. A name that already is an upstream id passes
-/// through. Claude and GPT aliases follow whatever generation the catalog currently offers, so the
+/// through. Claude aliases follow whatever generation the catalog currently offers, so the
 /// proxy does not break each time Google renames a model; the fallbacks cover an empty catalog.
 fn resolve_with_catalog(input_model: &str, catalog: &[ProxyModel]) -> String {
     if catalog.iter().any(|model| model.id == input_model) {
@@ -576,7 +573,8 @@ fn resolve_with_catalog(input_model: &str, catalog: &[ProxyModel]) -> String {
     } else if lower.contains("claude") || lower.contains("sonnet") {
         (Some("claude-sonnet"), "claude-sonnet-5-5-medium")
     } else if lower.contains("gpt") || lower.contains("oss") {
-        (Some("gpt-oss"), "gpt-oss-120b-medium")
+        // Never invent a retired upstream model or silently bill a different one.
+        return input_model.to_owned();
     } else if lower.contains("pro") || lower.contains("agent") {
         (None, "gemini-pro-agent")
     } else {
@@ -1751,13 +1749,12 @@ mod tests {
         assert_eq!(resolve_with_catalog("gemini-9-flash", &catalog), "gemini-9-flash");
         assert_eq!(resolve_with_catalog("claude-3-7-sonnet", &catalog), "claude-sonnet-9-0-medium");
         assert_eq!(resolve_with_catalog("claude-opus-4", &catalog), "claude-opus-9-0");
-        // No GPT model in this catalog: the built-in fallback applies.
-        assert_eq!(resolve_with_catalog("gpt-4o", &catalog), "gpt-oss-120b-medium");
+        assert_eq!(resolve_with_catalog("gpt-4o", &catalog), "gpt-4o");
     }
 
     #[test]
     fn test_resolve_upstream_model() {
-        assert_eq!(resolve_upstream_model("gpt-4o"), "gpt-oss-120b-medium");
+        assert_eq!(resolve_upstream_model("gpt-4o"), "gpt-4o");
         assert_eq!(resolve_upstream_model("claude-3-7-sonnet"), "claude-sonnet-5-5-medium");
         assert_eq!(resolve_upstream_model("claude-opus-4"), "claude-opus-5-5-medium");
         assert_eq!(resolve_upstream_model("gemini-2.5-pro"), "gemini-pro-agent");

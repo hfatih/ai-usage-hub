@@ -23,12 +23,13 @@ import {
 } from "lucide-react";
 import { Fragment, useState } from "react";
 import { byProviderOrder } from "../lib/providers";
-import { formatUsageValue, relativeTime, resetTime, shortResetTime, sourceLabel, usageProgress, usageTiming } from "../lib/format";
+import { formatPercent, formatUsageValue, relativeTime, usageLabel, sourceLabel, usageProgress, usageTiming } from "../lib/format";
 import { localizeValue, useTranslation } from "../i18n";
 import { useHub } from "../stores/hub";
-import { api } from "../lib/ipc";
+import { api, confirmAction } from "../lib/ipc";
 import { byPlatform } from "../lib/platform";
-import { AccountProxyButton, AntigravityProcessButtons, ArgonQuotaChip, ResetStatusButton, sortPoolAccounts, tierLabel } from "./accounts/PoolAccountExtras";
+import { PoolQuota, QuotaTrack } from "../components/Quota";
+import { AccountProxyButton, AntigravityProcessButtons, ResetStatusButton, sortPoolAccounts, tierLabel } from "./accounts/PoolAccountExtras";
 
 
 const LINK_COPIED = byPlatform(
@@ -48,6 +49,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
     captureAntigravityAccount,
     addAntigravityAccount,
     deleteAntigravityAccount,
+    switchingId,
     switchAntigravityAccount,
     toggleAntigravityAutoSwitch,
     startAntigravityOAuthLogin,
@@ -62,7 +64,8 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
 
   const groupedAccounts = byProviderOrder(accounts, (account) => account.providerId);
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
-  const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const switching = switchingId !== null;
+  const activeLabel = liveSession?.isRunning ? t("Verified IDE Session") : t("Selected account");
   const [capturing, setCapturing] = useState(false);
   const [oauthLoading, setOauthLoading] = useState(false);
   const [oauthBanner, setOauthBanner] = useState<string | null>(null);
@@ -74,12 +77,16 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
   const [batchBanner, setBatchBanner] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
 
+  function showAccountError(error: unknown) {
+    useHub.setState({ accountNotice: { error: String(error) } });
+  }
+
   function toggleSelected(id: string) {
     setSelected(selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]);
   }
 
   async function removeSelected() {
-    if (!window.confirm(t("Delete {count} selected accounts from the Antigravity account pool?", { count: selected.length }))) return;
+    if (!await confirmAction(t("Delete {count} selected accounts from the Antigravity account pool?", { count: selected.length }))) return;
     for (const id of selected) await deleteAntigravityAccount(id);
     setSelected([]);
   }
@@ -120,7 +127,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
       setBatchBanner(t("Quotas refreshed"));
       setTimeout(() => setBatchBanner(null), 3000);
     } catch (err) {
-      alert(String(err));
+      showAccountError(err);
     } finally {
       setRefreshingAll(false);
     }
@@ -133,7 +140,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
       setBatchBanner(t("Local account scanned"));
       setTimeout(() => setBatchBanner(null), 3000);
     } catch (err) {
-      alert(String(err));
+      showAccountError(err);
     } finally {
       setScanning(false);
     }
@@ -143,46 +150,35 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
     try {
       setSyncingSession(true);
       const session = await syncAntigravitySession();
-      setBatchBanner(
-        t("Antigravity session verified and synced: {email}", {
-          email: session.email || t("No active session found"),
-        })
-      );
+      setBatchBanner(session.email
+        ? t("Antigravity session verified and synced: {email}", { email: session.email })
+        : t("No active session found"));
       setTimeout(() => setBatchBanner(null), 3500);
     } catch (err) {
-      alert(String(err));
+      showAccountError(err);
     } finally {
       setSyncingSession(false);
     }
   }
 
   async function removeGeneric(id: string, email: string) {
-    if (!window.confirm(t("Delete {email} and its local usage history from AI Usage Hub? The provider account itself will not be deleted.", { email }))) return;
+    if (!await confirmAction(t("Delete {email} and its local usage history from AI Usage Hub? The provider account itself will not be deleted.", { email }))) return;
     await deleteAccount(id);
   }
 
   async function removeAntigravity(id: string, email: string) {
-    if (!window.confirm(t("Delete {email} from Antigravity account pool?", { email }))) return;
+    if (!await confirmAction(t("Delete {email} from Antigravity account pool?", { email }))) return;
     await deleteAntigravityAccount(id);
-  }
-
-  async function handleSwitch(id: string) {
-    try {
-      setSwitchingId(id);
-      await switchAntigravityAccount(id);
-    } catch (err) {
-      alert(String(err));
-    } finally {
-      setSwitchingId(null);
-    }
   }
 
   async function handleCapture() {
     try {
       setCapturing(true);
-      await captureAntigravityAccount();
+      const captured = await captureAntigravityAccount();
+      setBatchBanner(t("Antigravity session verified and synced: {email}", { email: captured.email }));
+      setTimeout(() => setBatchBanner(null), 3500);
     } catch (err) {
-      alert(String(err));
+      showAccountError(err);
     } finally {
       setCapturing(false);
     }
@@ -195,7 +191,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
       await startAntigravityOAuthLogin(openBrowser);
       setOauthBanner(null);
     } catch (err) {
-      alert(String(err));
+      showAccountError(err);
     } finally {
       setOauthLoading(false);
       setOauthBanner(null);
@@ -208,7 +204,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
     try {
       await navigator.clipboard.writeText(await api.getAntigravityOAuthUrl());
     } catch (err) {
-      alert(String(err));
+      showAccountError(err);
       return;
     }
     if (oauthLoading) setOauthBanner(t(LINK_COPIED));
@@ -230,7 +226,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
       URL.revokeObjectURL(url);
       alert(t("Accounts exported successfully"));
     } catch (err) {
-      alert(String(err));
+      showAccountError(err);
     }
   }
 
@@ -295,7 +291,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
   return (
     <section>
       {/* ANTIGRAVITY POOL & AUTO-SWITCHER SECTION */}
-      <div className="page-heading">
+      <div className="page-heading pool-heading">
         <div>
           <span className="eyebrow">{t("Auto-Switcher")}</span>
           <h1>{t("Antigravity Account Pool")}</h1>
@@ -326,7 +322,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
           <button
             type="button"
             className={`auto-switch-toggle ${settings?.antigravityAutoSwitch ? "is-active" : ""}`}
-            onClick={() => void toggleAntigravityAutoSwitch(!settings?.antigravityAutoSwitch)}
+            onClick={() => void toggleAntigravityAutoSwitch(!settings?.antigravityAutoSwitch).catch(showAccountError)}
             title={settings?.antigravityAutoSwitch ? t("Auto-switch enabled") : t("Auto-switch disabled")}
           >
             <Zap size={14} />
@@ -337,7 +333,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
             type="button"
             className="secondary-button"
             onClick={() => void handleCapture()}
-            disabled={capturing}
+            disabled={capturing || switching}
             title={t("Capture active account credentials from Antigravity IDE")}
           >
             <Download className={capturing ? "spin" : ""} size={14} />
@@ -416,7 +412,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
           <div className="live-session-badge">
             <span className={`status-indicator ${liveSession?.isRunning ? "status-indicator--live" : "status-indicator--idle"}`} />
             <strong>
-              {liveSession?.isRunning
+              {!liveSession ? t("Syncing session...") : liveSession.isRunning
                 ? t("Antigravity IDE Connected")
                 : t("Antigravity IDE Closed (System Vault)")}
             </strong>
@@ -425,7 +421,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
             type="button"
             className="sync-session-btn"
             onClick={() => void handleSyncSession()}
-            disabled={syncingSession}
+            disabled={syncingSession || switching}
             title={t("Sync & Verify Live Session")}
           >
             <RefreshCw className={syncingSession ? "spin" : ""} size={13} />
@@ -436,8 +432,8 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
 
         <div className="live-session-content">
           <div className="live-session-field">
-            <small>{t("Verified Active Account")}</small>
-            <span className="live-email">{liveSession?.email || t("No active session found")}</span>
+            <small>{t(liveSession?.isRunning ? "Verified Active Account" : "Selected account")}</small>
+            <span className="live-email">{liveSession?.email || (!liveSession && antigravityAccounts.find((account) => account.isCurrent)?.email) || t("No active session found")}</span>
           </div>
           <div className="live-session-field">
             <small>{t("Subscription / Tier")}</small>
@@ -451,9 +447,9 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
           </div>
           {liveSession?.quotaRemainingPercent != null && (
             <div className="live-session-field">
-              <small>{t("Instant Usable Quota")}</small>
+              <small>{t("5-hour average")}</small>
               <span className="live-quota-val">
-                %{Math.round(liveSession.quotaRemainingPercent)}
+                {formatPercent(liveSession.quotaRemainingPercent)}
               </span>
             </div>
           )}
@@ -486,9 +482,9 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                 onChange={(e) => setSortBy(e.target.value as any)}
                 style={{ width: "auto", height: 32, fontSize: 12, padding: "0 8px" }}
               >
-                <option value="quota">{t("Highest quota")}</option>
-                <option value="gemini">{t("Gemini quota")}</option>
-                <option value="claude">{t("Claude / GPT quota")}</option>
+                <option value="quota">{t("Highest 5-hour average")}</option>
+                <option value="gemini">{t("Gemini · 5 hours")}</option>
+                <option value="claude">{t("Claude · 5 hours")}</option>
                 <option value="recent">{t("Recently used")}</option>
                 <option value="email">{t("Email (A-Z)")}</option>
                 <option value="status">{t("Status")}</option>
@@ -509,7 +505,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
 
             {selected.length > 0 ? (
               <>
-                <button type="button" className="danger-button" style={{ height: 32 }} onClick={() => void removeSelected()}>
+                <button type="button" className="danger-button" style={{ height: 32 }} disabled={switching} onClick={() => void removeSelected().catch(showAccountError)}>
                   <Trash2 size={13} />
                   {t("Delete selected ({count})", { count: selected.length })}
                 </button>
@@ -528,7 +524,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
               className="secondary-button"
               style={{ height: 32, fontSize: 12, padding: "4px 10px" }}
               onClick={() => void handleScanLocal()}
-              disabled={scanning}
+              disabled={scanning || switching}
               title={t("Scan system account")}
             >
               <Download className={scanning ? "spin" : ""} size={13} />
@@ -558,7 +554,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                       <small>Google / Antigravity</small>
                       {isBest && (
                         <span className="status-badge" style={{ background: "rgba(245, 158, 11, 0.15)", color: "#fbbf24", border: "1px solid rgba(245, 158, 11, 0.3)" }}>
-                          <Star size={10} /> {t("Best Account")}
+                          <Star size={10} /> {t("Top 5-hour average")}
                         </span>
                       )}
                     </div>
@@ -567,14 +563,14 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                   </div>
                   {account.isCurrent ? (
                     <span className="connection-pill connection-pill--connected" style={{ background: "rgba(219, 168, 194, 0.15)", border: "1px solid rgba(219, 168, 194, 0.4)", color: "#ffffff", fontWeight: 700 }}>
-                      <Check size={12} /> {t("Verified IDE Session")}
+                      <Check size={12} /> {activeLabel}
                     </span>
                   ) : (
                     <button
                       type="button"
                       className="secondary-button switch-btn"
-                      onClick={() => void handleSwitch(account.id)}
-                      disabled={switchingId === account.id}
+                      onClick={() => void switchAntigravityAccount(account.id)}
+                      disabled={switching || capturing || scanning || syncingSession}
                     >
                       <ArrowRightLeft size={13} className={switchingId === account.id ? "spin" : ""} />
                       {switchingId === account.id ? t("Switching...") : t("Switch")}
@@ -583,23 +579,9 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                 </header>
 
                 <div className="account-usage-list">
-                  <div className="account-usage">
-                    <div>
-                      <span>{t("Quota remaining")}</span>
-                      <strong>
-                        {account.quotaRemainingPercent != null
-                          ? account.quotaRemainingPercent > 0 && account.quotaRemainingPercent < 1
-                            ? "<1%"
-                            : `${Math.round(account.quotaRemainingPercent)}%`
-                          : t("Calculated")}
-                      </strong>
-                    </div>
-                    {account.quotaRemainingPercent != null && (
-                      <div className="usage-track">
-                        <span style={{ width: `${Math.max(0, Math.min(100, account.quotaRemainingPercent))}%` }} />
-                      </div>
-                    )}
-                    <small>
+                  <PoolQuota account={account} />
+                  <div className="quota-status">
+                    <span>
                       {account.status === "forbidden" ? (
                         <span style={{ color: "#ef4444", display: "inline-flex", alignItems: "center", gap: 3 }}>
                           <AlertTriangle size={11} /> {t("Forbidden (403)")}
@@ -617,80 +599,9 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                           <ShieldCheck size={11} /> {t("Healthy")}
                         </>
                       )}
-                    </small>
-
-                    {account.quotaDetails && (
-                      <div className="account-model-breakdown">
-                        <div
-                          className="model-quota-chip"
-                          title={account.quotaDetails.geminiResetAt ? resetTime(account.quotaDetails.geminiResetAt) : undefined}
-                        >
-                          <div className="model-quota-chip-header">
-                            <span className="model-quota-label">Gemini 5H</span>
-                            <strong className="model-quota-val">
-                              {account.quotaDetails.gemini5h != null ? `${Math.round(account.quotaDetails.gemini5h)}%` : "—"}
-                            </strong>
-                          </div>
-                          {account.quotaDetails.geminiResetAt && account.quotaDetails.gemini5h != null && account.quotaDetails.gemini5h < 100 && (
-                            <span className="model-quota-reset">
-                              🕒 {shortResetTime(account.quotaDetails.geminiResetAt)}
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          className="model-quota-chip"
-                          title={account.quotaDetails.geminiWeeklyResetAt ? resetTime(account.quotaDetails.geminiWeeklyResetAt) : undefined}
-                        >
-                          <div className="model-quota-chip-header">
-                            <span className="model-quota-label">Gemini W</span>
-                            <strong className="model-quota-val">
-                              {account.quotaDetails.geminiWeekly != null ? `${Math.round(account.quotaDetails.geminiWeekly)}%` : "—"}
-                            </strong>
-                          </div>
-                          {account.quotaDetails.geminiWeeklyResetAt && account.quotaDetails.geminiWeekly != null && account.quotaDetails.geminiWeekly < 100 && (
-                            <span className="model-quota-reset">
-                              🕒 {shortResetTime(account.quotaDetails.geminiWeeklyResetAt)}
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          className="model-quota-chip"
-                          title={account.quotaDetails.claudeResetAt ? resetTime(account.quotaDetails.claudeResetAt) : undefined}
-                        >
-                          <div className="model-quota-chip-header">
-                            <span className="model-quota-label">Claude 5H</span>
-                            <strong className="model-quota-val">
-                              {account.quotaDetails.claude5h != null ? `${Math.round(account.quotaDetails.claude5h)}%` : "—"}
-                            </strong>
-                          </div>
-                          {account.quotaDetails.claudeResetAt && account.quotaDetails.claude5h != null && account.quotaDetails.claude5h < 100 && (
-                            <span className="model-quota-reset">
-                              🕒 {shortResetTime(account.quotaDetails.claudeResetAt)}
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          className="model-quota-chip"
-                          title={account.quotaDetails.claudeWeeklyResetAt ? resetTime(account.quotaDetails.claudeWeeklyResetAt) : undefined}
-                        >
-                          <div className="model-quota-chip-header">
-                            <span className="model-quota-label">Claude W</span>
-                            <strong className="model-quota-val">
-                              {account.quotaDetails.claudeWeekly != null
-                                ? account.quotaDetails.claudeWeekly > 0 && account.quotaDetails.claudeWeekly < 1
-                                  ? "<1%"
-                                  : `${Math.round(account.quotaDetails.claudeWeekly)}%`
-                                : "—"}
-                            </strong>
-                          </div>
-                          {account.quotaDetails.claudeWeeklyResetAt && account.quotaDetails.claudeWeekly != null && account.quotaDetails.claudeWeekly < 100 && (
-                            <span className="model-quota-reset">
-                              🕒 {shortResetTime(account.quotaDetails.claudeWeeklyResetAt)}
-                            </span>
-                          )}
-                        </div>
-                        <ArgonQuotaChip account={account} />
-                      </div>
+                    </span>
+                    {account.quotaRemainingPercent != null && (
+                      <span>{t("5-hour average")} <b>{formatPercent(account.quotaRemainingPercent)}</b></span>
                     )}
                   </div>
                 </div>
@@ -698,7 +609,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                 <footer>
                   <span>
                     <Clock3 size={12} />
-                    {account.isCurrent ? t("Active now") : `${t("Last known snapshot")} · ${relativeTime(account.lastUsed)}`}
+                    {account.isCurrent ? (liveSession?.isRunning ? t("Active now") : t("Selected account")) : `${t("Last known snapshot")} · ${relativeTime(account.lastUsed)}`}
                   </span>
                   <ResetStatusButton account={account} />
                   <AccountProxyButton account={account} />
@@ -710,7 +621,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                   <button
                     type="button"
                     className="danger-button"
-                    onClick={() => void removeAntigravity(account.id, account.email)}
+                    disabled={switching} onClick={() => void removeAntigravity(account.id, account.email).catch(showAccountError)}
                     title={t("Delete")}
                   >
                     <Trash2 size={14} />
@@ -749,7 +660,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                         </div>
                         {isBest && (
                           <span className="status-badge" style={{ background: "rgba(245, 158, 11, 0.15)", color: "#fbbf24", border: "1px solid rgba(245, 158, 11, 0.3)" }}>
-                            <Star size={10} /> {t("Best Account")}
+                            <Star size={10} /> {t("Top 5-hour average")}
                           </span>
                         )}
                       </div>
@@ -757,7 +668,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                     <td>
                       {account.isCurrent ? (
                         <span className="connection-pill connection-pill--connected" style={{ background: "rgba(219, 168, 194, 0.15)", border: "1px solid rgba(219, 168, 194, 0.4)", color: "#ffffff", fontWeight: 700 }}>
-                          <Check size={11} /> {t("Verified IDE Session")}
+                          <Check size={11} /> {activeLabel}
                         </span>
                       ) : account.status === "forbidden" ? (
                         <span className="status-badge" style={{ background: "rgba(239, 68, 68, 0.15)", color: "#f87171", border: "1px solid rgba(239, 68, 68, 0.3)" }}>
@@ -778,40 +689,11 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                       )}
                     </td>
                     <td>
-                      <div className="table-quota-cell">
-                        <span>
-                          {account.quotaRemainingPercent != null
-                            ? account.quotaRemainingPercent > 0 && account.quotaRemainingPercent < 1
-                              ? "<1%"
-                              : `${Math.round(account.quotaRemainingPercent)}%`
-                            : t("Calculated")}
-                        </span>
-                        {account.quotaRemainingPercent != null && (
-                          <div className="usage-track-sm">
-                            <span style={{ width: `${Math.max(0, Math.min(100, account.quotaRemainingPercent))}%` }} />
-                          </div>
-                        )}
-                        {account.quotaDetails && (
-                          <div className="table-model-chips">
-                            <span title={account.quotaDetails.geminiResetAt ? resetTime(account.quotaDetails.geminiResetAt) : undefined}>
-                              G 5H: {account.quotaDetails.gemini5h != null ? `${Math.round(account.quotaDetails.gemini5h)}%` : "—"}
-                              {account.quotaDetails.geminiResetAt && account.quotaDetails.gemini5h != null && account.quotaDetails.gemini5h < 100 && (
-                                ` (${shortResetTime(account.quotaDetails.geminiResetAt)})`
-                              )}
-                            </span>
-                            <span title={account.quotaDetails.claudeResetAt ? resetTime(account.quotaDetails.claudeResetAt) : undefined}>
-                              C 5H: {account.quotaDetails.claude5h != null ? `${Math.round(account.quotaDetails.claude5h)}%` : "—"}
-                              {account.quotaDetails.claudeResetAt && account.quotaDetails.claude5h != null && account.quotaDetails.claude5h < 100 && (
-                                ` (${shortResetTime(account.quotaDetails.claudeResetAt)})`
-                              )}
-                            </span>
-                          </div>
-                        )}
-                      </div>
+                      <PoolQuota account={account} />
                     </td>
                     <td>
                       <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                        {account.isCurrent ? t("Active now") : relativeTime(account.lastUsed)}
+                        {account.isCurrent ? (liveSession?.isRunning ? t("Active now") : t("Selected account")) : relativeTime(account.lastUsed)}
                       </span>
                     </td>
                     <td>
@@ -827,8 +709,8 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                           <button
                             type="button"
                             className="secondary-button-sm"
-                            onClick={() => void handleSwitch(account.id)}
-                            disabled={switchingId === account.id}
+                            onClick={() => void switchAntigravityAccount(account.id)}
+                            disabled={switching || capturing || scanning || syncingSession}
                           >
                             <ArrowRightLeft size={11} className={switchingId === account.id ? "spin" : ""} />
                             {switchingId === account.id ? t("Switching...") : t("Switch")}
@@ -837,7 +719,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                         <button
                           type="button"
                           className="danger-button-sm"
-                          onClick={() => void removeAntigravity(account.id, account.email)}
+                          disabled={switching} onClick={() => void removeAntigravity(account.id, account.email).catch(showAccountError)}
                           title={t("Delete")}
                         >
                           <Trash2 size={12} />
@@ -903,14 +785,10 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                     return (
                       <div className="account-usage" key={usage.metric}>
                         <div>
-                          <span>{localizeValue(usage.label, language)}</span>
+                          <span>{usageLabel(usage)}</span>
                           <strong>{formatUsageValue(usage)}</strong>
                         </div>
-                        {percent != null && (
-                          <div className="usage-track">
-                            <span style={{ width: `${percent}%` }} />
-                          </div>
-                        )}
+                        {percent != null && <QuotaTrack percent={percent} />}
                         <small>
                           <ShieldCheck size={11} />
                           {sourceLabel(usage.source)} · {usageTiming(usage)}
@@ -933,7 +811,7 @@ export function AccountsPage({ onManageGoogle }: { onManageGoogle?: (email?: str
                 <button
                   type="button"
                   className="danger-button"
-                  onClick={() => void removeGeneric(account.id, account.email)}
+                  onClick={() => void removeGeneric(account.id, account.email).catch(showAccountError)}
                 >
                   <Trash2 size={14} />
                   {t("Delete")}

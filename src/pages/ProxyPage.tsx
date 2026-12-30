@@ -23,7 +23,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api } from "../lib/ipc";
+import { api, confirmAction } from "../lib/ipc";
 import { useTranslation } from "../i18n";
 import { useHub } from "../stores/hub";
 import type { ModelMapRule, ProxyModel, ProxyStatus } from "../types";
@@ -40,7 +40,7 @@ export function ProxyPage() {
   const apiKey = (keyRequired && settings?.proxyApiKey) || "antigravity";
 
   async function regenerateKey() {
-    if (!window.confirm(t("Create a new key? Tools using the old key stop working until you update them."))) return;
+    if (!await confirmAction(t("Create a new key? Tools using the old key stop working until you update them."))) return;
     useHub.setState({ settings: await api.regenerateProxyApiKey() });
   }
 
@@ -66,7 +66,10 @@ export function ProxyPage() {
 
   useEffect(() => {
     void fetchStatus();
-    api.proxyModels().then(setLiveModels).catch(() => {});
+    api.proxyModels().then(models => {
+      setLiveModels(models);
+      if (models.length) setTestModel(current => models.some(model => model.id === current) ? current : models[0].id);
+    }).catch(() => {});
     const timer = setInterval(() => void fetchStatus(), 5000);
     return () => clearInterval(timer);
   }, []);
@@ -251,7 +254,7 @@ export function ProxyPage() {
           <div className="proxy-rule-list">
             {rules.map((rule, index) => (
               <div className="proxy-rule" key={index}>
-                <input className="search-input" value={rule.from} placeholder="gpt-4*" onChange={(event) => updateRule(index, { from: event.target.value })} />
+                <input className="search-input" value={rule.from} placeholder="claude-*" onChange={(event) => updateRule(index, { from: event.target.value })} />
                 <span>→</span>
                 {liveModels.length > 0 ? (
                   <select value={rule.to} onChange={(event) => updateRule(index, { to: event.target.value })}>
@@ -389,7 +392,7 @@ export function ProxyPage() {
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
               <span style={{ color: "var(--muted)" }}>Models:</span>
-              <span style={{ fontSize: 11, color: "var(--fg)" }}>claude-3-7-sonnet, gemini-2.5-pro, gpt-4o</span>
+              <span style={{ fontSize: 11, color: "var(--fg)" }}>{liveModels.length ? liveModels.slice(0, 3).map(model => model.displayName ?? model.id).join(", ") : "Gemini, Claude"}</span>
             </div>
           </div>
           <p className="integration-setup" style={{ fontSize: 12 }}>
@@ -603,12 +606,11 @@ export function ProxyPage() {
                 <option value="gemini-2.5-flash">gemini-2.5-flash</option>
                 <option value="gemini-2.5-pro">gemini-2.5-pro</option>
                 <option value="claude-3-7-sonnet">claude-3-7-sonnet</option>
-                <option value="gpt-4o">gpt-4o</option>
               </>
             )}
           </select>
           <span style={{ fontSize: 12, color: "var(--muted)" }}>
-            {t("Routes to")}: <code style={{ color: "var(--brand)" }}>{liveModels.some((model) => model.id === testModel) ? testModel : testModel.includes("claude") ? "claude-sonnet-5-5-medium" : testModel.includes("gpt") ? "gpt-oss-120b-medium" : testModel.includes("pro") ? "gemini-pro-agent" : "gemini-3.6-flash-high"}</code>
+            {t("Routes to")}: <code style={{ color: "var(--brand)" }}>{liveModels.some((model) => model.id === testModel) ? testModel : testModel.includes("claude") ? "claude-sonnet-5-5-medium" : testModel.includes("pro") ? "gemini-pro-agent" : "gemini-3.6-flash-high"}</code>
           </span>
         </div>
 

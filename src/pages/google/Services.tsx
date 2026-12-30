@@ -101,6 +101,7 @@ function ServiceCard({
 }) {
   const text = useGoogleText();
   const accounts = snapshot.accounts.filter((a) => a.enabled && !a.archived);
+  const switchingId = useHub((state) => state.switchingId);
   const [chosen, setChosen] = useState(service.lastAccountId ?? "");
   const accountId = accounts.some((a) => a.id === chosen) ? chosen : "";
   const selectedAccount = accounts.find((account) => account.id === accountId);
@@ -204,26 +205,16 @@ function ServiceCard({
         selectedAccount?.antigravityId && (
           <button
             className="card-action"
-            disabled={busy}
-            onClick={() =>
-              void run(
-                async () => {
-                  await useHub
-                    .getState()
-                    .switchAntigravityAccount(selectedAccount.antigravityId!);
-                  return googleApi.snapshot();
-                },
-                text(
-                  "Antigravity IDE switched to the selected linked account.",
-                  "Antigravity IDE seçilen bağlı hesaba geçirildi.",
-                ),
-              )
-            }
+            disabled={busy || switchingId !== null}
+            onClick={async () => {
+              if (await useHub.getState().switchAntigravityAccount(selectedAccount.antigravityId!)) {
+                await run(() => googleApi.snapshot());
+              }
+            }}
           >
-            {text(
-              "Switch Antigravity IDE to this account",
-              "Antigravity IDE bu hesaba geçsin",
-            )}
+            {switchingId === selectedAccount.antigravityId
+              ? text("Switching...", "Geçiliyor...")
+              : text("Switch Antigravity IDE to this account", "Antigravity IDE bu hesaba geçsin")}
           </button>
         )}
       {!accounts.length && (

@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
+import { api } from "../lib/ipc";
 import {
   Activity,
   Bell,
@@ -14,6 +15,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   UserRoundCog,
+  X,
 } from "lucide-react";
 import { useHub } from "../stores/hub";
 import { localizeValue, useTranslation } from "../i18n";
@@ -39,6 +41,37 @@ interface Props {
   page: PageId;
   onPageChange: (page: PageId) => void;
   children: ReactNode;
+}
+
+function AccountNotice() {
+  const notice = useHub((state) => state.accountNotice);
+  const { t } = useTranslation();
+  const dismiss = () => useHub.setState({ accountNotice: null });
+  useEffect(() => {
+    if (!notice || "error" in notice) return;
+    const timer = window.setTimeout(dismiss, 4500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+  if (!notice) return null;
+  const error = "error" in notice ? notice.error.replace(/^operation failed: /, "") : null;
+  const full = error?.startsWith("Credential write failed: Windows Credential Manager is full.")
+    && !error.includes("Could not restore");
+  return (
+    <div className="account-notice" role={error ? "alert" : "status"}>
+      <div>
+        {"email" in notice ? t("Selected {email} for Antigravity.", { email: notice.email })
+          : full ? t("Windows Credential Manager is full. Free space under Windows Credentials and try again.")
+          : t(error || notice.error)}
+        {full && (
+          <button className="secondary-button" onClick={() => void api.openCredentialManager().catch((reason) =>
+            useHub.setState({ accountNotice: { error: String(reason) } }))}>
+            {t("Open Credential Manager")}
+          </button>
+        )}
+      </div>
+      <button className="icon-button" onClick={dismiss} aria-label={t("Dismiss notification")}><X size={16} /></button>
+    </div>
+  );
 }
 
 export function AppShell({ page, onPageChange, children }: Props) {
@@ -81,6 +114,7 @@ export function AppShell({ page, onPageChange, children }: Props) {
         </header>
         {error && <div className="error-banner" role="alert">{localizeValue(error, language)}</div>}
         <div className="page-content">{children}</div>
+        <AccountNotice />
       </main>
     </div>
   );

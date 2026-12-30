@@ -9,6 +9,8 @@ interface HubState {
   accounts: AccountSummary[];
   antigravityAccounts: AntigravityAccount[];
   liveSession: AntigravityLiveSession | null;
+  switchingId: string | null;
+  accountNotice: { error: string } | { email: string } | null;
   usageHistory: UsageHistoryPoint[];
   usageTrends: UsageTrend[];
   notifications: ActivityEvent[];
@@ -23,7 +25,7 @@ interface HubState {
   captureAntigravityAccount: () => Promise<AntigravityAccount>;
   addAntigravityAccount: (email: string, refreshToken: string) => Promise<AntigravityAccount>;
   deleteAntigravityAccount: (accountId: string) => Promise<void>;
-  switchAntigravityAccount: (accountId: string) => Promise<AntigravityAccount>;
+  switchAntigravityAccount: (accountId: string) => Promise<boolean>;
   toggleAntigravityAutoSwitch: (enabled: boolean) => Promise<void>;
   startAntigravityOAuthLogin: (openBrowser?: boolean) => Promise<AntigravityAccount>;
   completeAntigravityOAuthCode: (code: string) => Promise<AntigravityAccount>;
@@ -39,6 +41,19 @@ interface HubState {
   setExecutable: (appId: string, path: string) => Promise<void>;
 }
 
+// The live command syncs the active account to SQLite. Read the pool after that write.
+let poolRevision = 0;
+async function readPool() {
+  const revision = poolRevision;
+  const liveSession = await api.getAntigravityLiveSession();
+  const antigravityAccounts = await api.antigravityAccounts();
+  return { revision, liveSession, antigravityAccounts };
+}
+
+function currentPool({ revision, ...pool }: Awaited<ReturnType<typeof readPool>>) {
+  return revision === poolRevision ? pool : {};
+}
+
 export const useHub = create<HubState>((set, get) => ({
   snapshot: null,
   settings: null,
@@ -46,6 +61,8 @@ export const useHub = create<HubState>((set, get) => ({
   accounts: [],
   antigravityAccounts: [],
   liveSession: null,
+  switchingId: null,
+  accountNotice: null,
   usageHistory: [],
   usageTrends: [],
   notifications: [],
@@ -58,14 +75,14 @@ export const useHub = create<HubState>((set, get) => ({
     // the very first load shows the skeleton; later ones swap the data in place.
     set({ loading: get().snapshot === null, error: null });
     try {
-      const [snapshot, fetchedSettings, accounts, antigravityAccounts, liveSession, usageHistory, notifications, security] = await Promise.all([
-        api.dashboard(), api.settings(), api.accounts(), api.antigravityAccounts(), api.getAntigravityLiveSession(), api.usageHistory(), api.notifications(), api.security(),
+      const [snapshot, fetchedSettings, accounts, pool, usageHistory, notifications, security] = await Promise.all([
+        api.dashboard(), api.settings(), api.accounts(), readPool(), api.usageHistory(), api.notifications(), api.security(),
       ]);
       // Keep the same object when nothing changed, so pages that edit a draft of the settings
       // (Settings, API Proxy) do not lose unsaved edits on every background reload.
       const current = get().settings;
       const settings = current && JSON.stringify(current) === JSON.stringify(fetchedSettings) ? current : fetchedSettings;
-      set({ snapshot, settings, accounts, antigravityAccounts, liveSession, usageHistory, notifications, security, loading: false });
+      set({ snapshot, settings, accounts, ...currentPool(pool), usageHistory, notifications, security, loading: false });
       // Secondary data: a failure here must not blank the dashboard.
       void Promise.all([api.activity(), api.usageTrends()])
         .then(([activity, usageTrends]) => set({ activity, usageTrends }))
@@ -78,10 +95,10 @@ export const useHub = create<HubState>((set, get) => ({
     set({ refreshing: true, error: null });
     try {
       const snapshot = await api.refresh();
-      const [accounts, antigravityAccounts, liveSession, usageHistory, notifications, security] = await Promise.all([
-        api.accounts(), api.antigravityAccounts(), api.getAntigravityLiveSession(), api.usageHistory(), api.notifications(), api.security(),
+      const [accounts, pool, usageHistory, notifications, security] = await Promise.all([
+        api.accounts(), readPool(), api.usageHistory(), api.notifications(), api.security(),
       ]);
-      set({ snapshot, accounts, antigravityAccounts, liveSession, usageHistory, notifications, security, refreshing: false });
+      set({ snapshot, accounts, ...currentPool(pool), usageHistory, notifications, security, refreshing: false });
       void Promise.all([api.activity(), api.usageTrends()])
         .then(([activity, usageTrends]) => set({ activity, usageTrends }))
         .catch(() => {});
@@ -109,12 +126,26 @@ export const useHub = create<HubState>((set, get) => ({
     set({ antigravityAccounts });
   },
   switchAntigravityAccount: async (accountId) => {
-    const switched = await api.switchAntigravityAccount(accountId);
-    const antigravityAccounts = await api.antigravityAccounts();
-    set({ antigravityAccounts });
-    // Trigger dashboard refresh so live usage updates immediately
-    get().refresh().catch(() => {});
-    return switched;
+    if (get().switchingId !== null) return false;
+    set({ switchingId: accountId, accountNotice: null });
+    try {
+      const switched = await api.switchAntigravityAccount(accountId);
+      ++poolRevision;
+      set((state) => ({
+        antigravityAccounts: state.antigravityAccounts.map((account) =>
+          account.id === switched.id ? switched : { ...account, isCurrent: false }),
+        liveSession: null,
+        accountNotice: { email: switched.email },
+      }));
+      // The switch command verifies the identity. Refresh usage separately.
+      void get().refresh();
+      return true;
+    } catch (error) {
+      set({ accountNotice: { error: String(error) } });
+      return false;
+    } finally {
+      set({ switchingId: null });
+    }
   },
   toggleAntigravityAutoSwitch: async (enabled) => {
     await api.toggleAntigravityAutoSwitch(enabled);
@@ -153,8 +184,7 @@ export const useHub = create<HubState>((set, get) => ({
   },
   scanLocalAntigravityAccounts: async () => {
     const accounts = await api.scanLocalAntigravityAccounts();
-    const antigravityAccounts = await api.antigravityAccounts();
-    set({ antigravityAccounts });
+    set({ antigravityAccounts: accounts });
     get().refresh().catch(() => {});
     return accounts;
   },

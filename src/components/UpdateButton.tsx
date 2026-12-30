@@ -2,7 +2,7 @@ import { Download, ExternalLink, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { version } from "../../package.json";
 import { useTranslation } from "../i18n";
-import { api, type UpdateInfo } from "../lib/ipc";
+import { api, confirmAction, type UpdateInfo } from "../lib/ipc";
 
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 
@@ -34,7 +34,7 @@ export function UpdateButton({ settings = false }: { settings?: boolean }) {
   }
 
   async function install() {
-    if (!update?.canInstall || !window.confirm(t("Install AI Usage Hub {version}? The app closes while the installer runs.", { version: update.latestVersion }))) return;
+    if (!update?.canInstall || !await confirmAction(t("Install AI Usage Hub {version}? The app closes while the installer runs.", { version: update.latestVersion }))) return;
     setBusy("install");
     setError("");
     try {

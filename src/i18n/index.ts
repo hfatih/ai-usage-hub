@@ -47,6 +47,8 @@ export function localizeValue(value: string, language: Language = currentLanguag
 }
 
 export function localizeEvent(title: string, detail: string | null, type: string, language: Language): { title: string; detail: string | null } {
+  // Older usage alerts can carry the original Antigravity group name.
+  if (detail?.includes("Claude and GPT models")) detail = detail.replace("Claude and GPT models", "Claude");
   if (language === "en") return { title, detail };
   let resultTitle = title;
   let resultDetail = detail;

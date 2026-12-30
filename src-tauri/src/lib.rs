@@ -552,6 +552,7 @@ pub fn run() {
             commands::toggle_antigravity_auto_switch,
             commands::check_for_update,
             commands::install_update,
+            commands::open_credential_manager,
             commands::open_update_releases,
             commands::get_antigravity_oauth_url,
             commands::start_antigravity_oauth_login,

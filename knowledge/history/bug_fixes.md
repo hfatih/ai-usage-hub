@@ -1,5 +1,11 @@
 # Bug fix history
 
+- 2026-12-30 · The Antigravity 3p bucket still arrives with an obsolete display name. Normalize it to Claude on both provider paths and on read for existing history.
+
+- 2026-12-30 · Retired Argon was carried forward when missing from newer samples. Ignore the legacy fields, filter the retired bucket, and show reported quota values without synthetic refills.
+
+- 2026-12-30: Antigravity 2.42+ can publish a zero HTTPS port. The hub now uses the advertised loopback HTTP port in that case, disables redirects and proxies for these requests, and requires a matching live account after a restart. A failed Windows credential write leaves the selector unchanged. The desktop dialog plugin needs message permission and asynchronous confirmation. Switch errors now remain visible inside the app. Indexed usage queries and a single live sync per load reduce delays on the accounts page.
+
 - 2026-12-27: Every provider refresh (once a minute) parsed all Claude and Codex session logs of the last day from the first byte, about 3.5 GB and 9 seconds per refresh on a PC with long sessions (now 0.7 seconds with the same totals). `providers::read_appended` now keeps the read position and per-file state between refreshes and parses only the lines added since; a log that became shorter is read again. Messages and Codex steps carry their time, so the 24-hour window still moves.
 
 - 2026-12-27: The same usage alert was raised as a desktop toast every 5 seconds. `show_new_alerts` compares ids, but `Database::notifications` sorted by `created_at`, so with two alerts of the same second (or one carrying an older `retrieved_at`) the newest id was missed and that alert looked new on every pass. Each toast also makes Windows' WpnUserService write about 21 MB. The list is now in id order.

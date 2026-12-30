@@ -22,6 +22,7 @@ const QUOTA_UNIT: &str = "% remaining";
 
 #[derive(Debug)]
 struct LocalSession {
+    https: bool,
     port: u16,
     csrf_token: String,
 }
@@ -31,7 +32,10 @@ struct LocalSession {
 #[serde(rename_all = "camelCase")]
 struct HubDiscovery {
     pid: u32,
+    #[serde(default)]
     https_port: u16,
+    #[serde(default)]
+    http_port: u16,
     csrf_token: String,
 }
 
@@ -107,7 +111,7 @@ struct QuotaGroup {
 struct QuotaBucket {
     bucket_id: String,
     display_name: String,
-    remaining_fraction: f64,
+    remaining_fraction: Option<f64>,
     reset_time: Option<String>,
 }
 
@@ -168,7 +172,7 @@ pub fn live_session() -> Option<LiveSessionResult> {
                 .response
                 .groups
                 .iter()
-                .flat_map(|group| group.buckets.iter().map(move |bucket| to_usage(group, bucket, now)))
+                .flat_map(|group| group.buckets.iter().filter_map(move |bucket| to_usage(group, bucket, now)))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -192,7 +196,7 @@ pub fn live_session() -> Option<LiveSessionResult> {
 /// cheap enough to poll while waiting for an account switch to land.
 pub fn live_account_email() -> Option<String> {
     let session = find_antigravity_session()?;
-    request::<UserStatusEnvelope>(&local_client()?, &session, STATUS_METHOD, json!({}))
+    request::<UserStatusEnvelope>(&loopback_client(Duration::from_secs(2))?, &session, STATUS_METHOD, json!({}))
         .ok()?
         .user_status
         .email
@@ -200,10 +204,16 @@ pub fn live_account_email() -> Option<String> {
 }
 
 fn local_client() -> Option<Client> {
+    loopback_client(REQUEST_TIMEOUT)
+}
+
+fn loopback_client(timeout: Duration) -> Option<Client> {
     Client::builder()
         .danger_accept_invalid_certs(true)
-        .https_only(true)
-        .timeout(REQUEST_TIMEOUT)
+        // Only the loopback URL in request() is allowed to receive the discovery token.
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
         .build()
         .ok()
 }
@@ -284,6 +294,9 @@ fn summary_from_vault() -> Result<ProviderSummary> {
     // Renews the access token and writes the complete result (token, rotated refresh token,
     // id token and the new expiry) back where Antigravity reads it.
     let renew = |details: &mut crate::antigravity::KeyringTokenDetails| -> bool {
+        if cred.is_unified() {
+            return false;
+        }
         let Ok(token_resp) = crate::antigravity::refresh_google_oauth_token(&details.refresh_token, None) else {
             return false;
         };
@@ -297,10 +310,7 @@ fn summary_from_vault() -> Result<ProviderSummary> {
         details.expiry = DateTime::from_timestamp(Utc::now().timestamp() + token_resp.expires_in, 0)
             .unwrap_or_else(Utc::now)
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        let _ = crate::antigravity::write_system_antigravity_credential(&crate::antigravity::KeyringPayload {
-            token: details.clone(),
-            ..cred.clone()
-        });
+        crate::antigravity::save_renewed_sign_in(&cred, details);
         true
     };
 
@@ -347,7 +357,8 @@ fn request<T: DeserializeOwned>(
     body: serde_json::Value,
 ) -> Result<T> {
     let url = format!(
-        "https://127.0.0.1:{}/exa.language_server_pb.LanguageServerService/{method}",
+        "{}://127.0.0.1:{}/exa.language_server_pb.LanguageServerService/{method}",
+        if session.https { "https" } else { "http" },
         session.port
     );
     client
@@ -362,22 +373,20 @@ fn request<T: DeserializeOwned>(
         .map_err(operation)
 }
 
-fn to_usage(group: &QuotaGroup, bucket: &QuotaBucket, now: i64) -> UsageValue {
+fn to_usage(group: &QuotaGroup, bucket: &QuotaBucket, now: i64) -> Option<UsageValue> {
+    if crate::antigravity::retired_model(&bucket.bucket_id) {
+        return None;
+    }
     let reset_at = bucket
         .reset_time
         .as_deref()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|value| value.timestamp());
 
-    let fraction = if reset_at.is_some_and(|ts| now >= ts) {
-        1.0 // Reset time has arrived; quota fully renewed!
-    } else {
-        bucket.remaining_fraction
-    };
-
-    UsageValue {
+    let fraction = bucket.remaining_fraction?;
+    Some(UsageValue {
         metric: format!("antigravity_{}_remaining", bucket.bucket_id),
-        label: format!("{} · {}", group.display_name, bucket.display_name),
+        label: format!("{} · {}", crate::antigravity::quota_group_label(&bucket.bucket_id, &group.display_name), bucket.display_name),
         value: Some((fraction * 100.0).clamp(0.0, 100.0)),
         max_value: Some(100.0),
         unit: QUOTA_UNIT.into(),
@@ -385,7 +394,7 @@ fn to_usage(group: &QuotaGroup, bucket: &QuotaBucket, now: i64) -> UsageValue {
         confidence: Confidence::High,
         retrieved_at: now,
         reset_at,
-    }
+    })
 }
 
 /// Locates the running language server: by its discovery file (recent versions no longer pass the
@@ -430,13 +439,13 @@ fn find_antigravity_session() -> Option<LocalSession> {
         .into_iter()
         .find_map(|path| https_port_from_log(&path))
     {
-        return Some(LocalSession { port, csrf_token });
+        return Some(LocalSession { https: true, port, csrf_token });
     }
     // No usable log (its location differs between Antigravity builds): ask the OS which ports the
     // language server listens on and keep the one that answers as the HTTPS API.
     let client = local_client()?;
     listening_ports(pid).into_iter().find_map(|port| {
-        let session = LocalSession { port, csrf_token: csrf_token.clone() };
+        let session = LocalSession { https: true, port, csrf_token: csrf_token.clone() };
         request::<UserStatusEnvelope>(&client, &session, STATUS_METHOD, json!({}))
             .is_ok()
             .then_some(session)
@@ -482,16 +491,25 @@ fn ports_from_lsof(output: &str) -> Vec<u16> {
 /// Newest discovery file in `directory` that belongs to one of the running servers `pids`; files
 /// of ended servers are never cleaned up, so a file alone does not mean a live port.
 fn session_from_daemon(directory: &Path, pids: &[u32]) -> Option<LocalSession> {
+    if pids.is_empty() {
+        return None;
+    }
     fs::read_dir(directory)
         .ok()?
         .flatten()
         .filter_map(|entry| {
             let found: HubDiscovery = serde_json::from_str(&fs::read_to_string(entry.path()).ok()?).ok()?;
-            let usable = pids.contains(&found.pid) && valid_csrf_token(&found.csrf_token);
+            let usable = pids.contains(&found.pid) && valid_csrf_token(&found.csrf_token)
+                && (found.https_port != 0 || found.http_port != 0);
             usable.then(|| (entry.metadata().and_then(|meta| meta.modified()).ok(), found))
         })
         .max_by_key(|(modified, _)| *modified)
-        .map(|(_, found)| LocalSession { port: found.https_port, csrf_token: found.csrf_token })
+        // Antigravity 2.42+ advertises httpsPort: 0 and serves the same API on httpPort.
+        .map(|(_, found)| LocalSession {
+            https: found.https_port != 0,
+            port: if found.https_port != 0 { found.https_port } else { found.http_port },
+            csrf_token: found.csrf_token,
+        })
 }
 
 fn command_value(parts: &[std::ffi::OsString], flag: &str) -> Option<String> {
@@ -573,8 +591,24 @@ mod tests {
         write("hub_200.json", r#"{"pid":8,"httpsPort":199,"httpPort":200,"lsVersion":"2.40.0","csrfToken":"live-live-0123456789"}"#);
         write("hub_300.json", "not json");
         let found = session_from_daemon(directory.path(), &[8]).unwrap();
+        assert!(found.https);
         assert_eq!((found.port, found.csrf_token.as_str()), (199, "live-live-0123456789"));
         assert!(session_from_daemon(directory.path(), &[9]).is_none());
+    }
+
+    #[test]
+    fn http_only_daemons_use_loopback_and_ignore_unusable_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub_200.json");
+        for https in [r#""httpsPort":0,"#, ""] {
+            let discovery = format!(r#"{{"pid":8,{https}"httpPort":200,"csrfToken":"live-live-0123456789"}}"#);
+            fs::write(&path, discovery).unwrap();
+            let found = session_from_daemon(dir.path(), &[8]).unwrap();
+            assert!(!found.https);
+            assert_eq!(found.port, 200);
+        }
+        fs::write(&path, r#"{"pid":8,"httpsPort":0,"httpPort":0,"csrfToken":"live-live-0123456789"}"#).unwrap();
+        assert!(session_from_daemon(dir.path(), &[8]).is_none());
     }
 
     #[test]
@@ -587,11 +621,11 @@ mod tests {
             &QuotaBucket {
                 bucket_id: "gemini-5h".into(),
                 display_name: "Five Hour Limit Remaining".into(),
-                remaining_fraction: 0.938,
+                remaining_fraction: Some(0.938),
                 reset_time: Some("2026-09-18T03:17:36Z".into()),
             },
             1_700_000_000,
-        );
+        ).unwrap();
         assert_eq!(value.value, Some(93.8));
         assert_eq!(value.reset_at, Some(1_789_701_456));
         assert_eq!(value.source, UsageSource::LocalApplication);
@@ -662,12 +696,13 @@ mod tests {
     #[test]
     #[ignore = "requires running Antigravity app"]
     fn test_find_session() {
-        let sess = find_antigravity_session();
-        println!("FOUND SESSION: {:?}", sess.map(|session| session.port));
-        let s = summary().expect("summary should succeed");
-        println!("SUMMARY: plan={:?}, usage count={}", s.plan, s.usage.len());
-        for u in &s.usage {
-            println!("  -> metric={} label={} value={:?} reset_at={:?}", u.metric, u.label, u.value, u.reset_at);
-        }
+        let session = find_antigravity_session().expect("no running language server");
+        let email = live_account_email().expect("language server did not report an account");
+        let live = live_session().expect("no live status");
+        assert_eq!(live.port, session.port);
+        assert!(live.email.as_deref() == Some(email.as_str()));
+        let windows = live.usage.iter().filter(|row| row.unit == QUOTA_UNIT).count();
+        assert!(windows > 0);
+        println!("Live account verified, quota windows: {windows}, HTTPS: {}", session.https);
     }
 }

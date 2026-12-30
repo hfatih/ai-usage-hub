@@ -1,39 +1,9 @@
 import { Globe, Power, RotateCcw } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "../../i18n";
-import { relativeTime, resetTime, shortResetTime } from "../../lib/format";
-import { api } from "../../lib/ipc";
+import { api, confirmAction } from "../../lib/ipc";
 import { useHub } from "../../stores/hub";
 import type { AntigravityAccount } from "../../types";
-
-/**
- * Gemini 4 Argon weekly allowance. Only the running Antigravity app reports it, so for an account
- * that is not active the value is the last reading and the chip says how old it is.
- */
-export function ArgonQuotaChip({ account }: { account: AntigravityAccount }) {
-  const { t } = useTranslation();
-  const details = account.quotaDetails;
-  const value = details?.argonWeekly;
-  const resetAt = details?.argonWeeklyResetAt;
-  const stale = !account.isCurrent && details?.argonReadAt;
-  const title = value == null
-    ? t("Argon quota is read from Antigravity while this account is the active one.")
-    : [resetAt ? resetTime(resetAt) : null, stale ? `${t("Last read")} · ${relativeTime(details!.argonReadAt!)}` : null].filter(Boolean).join(" · ") || undefined;
-  return (
-    <div className="model-quota-chip model-quota-chip--wide" title={title}>
-      <div className="model-quota-chip-header">
-        <span className="model-quota-label">Gemini 4 Argon W</span>
-        <strong className="model-quota-val">{value != null ? `${Math.round(value)}%` : "—"}</strong>
-      </div>
-      {(resetAt && value != null && value < 100) || stale ? (
-        <span className="model-quota-reset">
-          {resetAt && value != null && value < 100 ? `🕒 ${shortResetTime(resetAt)}` : null}
-          {stale ? ` · ${t("Last read")} ${relativeTime(details!.argonReadAt!)}` : null}
-        </span>
-      ) : null}
-    </div>
-  );
-}
 
 /** Short plan name for a Google tier id such as `g1-ultra-tier`; null when the tier is unknown. */
 export function tierLabel(tier: string | null | undefined): string | null {
@@ -51,7 +21,7 @@ type PoolSort = "quota" | "recent" | "email" | "status" | "gemini" | "claude";
 export function sortPoolAccounts(accounts: AntigravityAccount[], sortBy: PoolSort): AntigravityAccount[] {
   const group = (account: AntigravityAccount, key: "gemini5h" | "claude5h") => account.quotaDetails?.[key] ?? -1;
   return [...accounts].sort((a, b) => {
-    if (sortBy === "quota") return (b.quotaRemainingPercent ?? 0) - (a.quotaRemainingPercent ?? 0);
+    if (sortBy === "quota") return (b.quotaRemainingPercent ?? -1) - (a.quotaRemainingPercent ?? -1);
     if (sortBy === "recent") return b.lastUsed - a.lastUsed;
     if (sortBy === "email") return a.email.localeCompare(b.email);
     if (sortBy === "status") return a.status.localeCompare(b.status);
@@ -131,11 +101,16 @@ export function AntigravityProcessButtons({ onDone }: { onDone: () => void }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
 
+  const switching = useHub((state) => state.switchingId !== null);
+
   async function close(force: boolean) {
-    if (force && !window.confirm(t("Force-close Antigravity? Unsaved work in the IDE is lost."))) return;
+    if (force && !await confirmAction(t("Force-close Antigravity? Unsaved work in the IDE is lost."))) return;
     try {
       setBusy(true);
-      await api.closeAntigravity(force);
+      if (!await api.closeAntigravity(force)) {
+        alert(t("Could not close Antigravity. Check whether it is running."));
+        return;
+      }
       setTimeout(onDone, 1500);
     } catch (reason) {
       alert(String(reason));
@@ -146,11 +121,11 @@ export function AntigravityProcessButtons({ onDone }: { onDone: () => void }) {
 
   return (
     <>
-      <button type="button" className="sync-session-btn" disabled={busy} onClick={() => void close(false)}>
+      <button type="button" className="sync-session-btn" disabled={busy || switching} onClick={() => void close(false)}>
         <Power size={13} />
         <span>{t("Close IDE")}</span>
       </button>
-      <button type="button" className="sync-session-btn" disabled={busy} onClick={() => void close(true)}>
+      <button type="button" className="sync-session-btn" disabled={busy || switching} onClick={() => void close(true)}>
         <Power size={13} />
         <span>{t("Force close")}</span>
       </button>

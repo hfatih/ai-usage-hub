@@ -1,5 +1,5 @@
 import type { UsageValue } from "../types";
-import { currentLanguage, translate } from "../i18n";
+import { currentLanguage, localizeValue, translate } from "../i18n";
 
 export function formatDuration(seconds: number): string {
   const language = currentLanguage();
@@ -41,10 +41,10 @@ export function resetTime(epochSeconds: number | null): string {
   if (!epochSeconds) return translate("Reset time unavailable");
   const absolute = formatDateTime(epochSeconds);
   const seconds = epochSeconds - Math.floor(Date.now() / 1000);
-  if (seconds <= 0) return translate("Renewed · {date}", currentLanguage(), { date: absolute });
+  if (seconds <= 0) return translate("Awaiting update · {date}", currentLanguage(), { date: absolute });
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.max(1, Math.floor((seconds % 3600) / 60));
+  const minutes = Math.max(hours ? 0 : 1, Math.floor((seconds % 3600) / 60));
   const tr = currentLanguage() === "tr";
   const relative = days > 0 ? `${days}${tr ? " gün" : "d"} ${hours}${tr ? " sa" : "h"}` : hours > 0 ? `${hours}${tr ? " sa" : "h"} ${minutes}${tr ? " dk" : "m"}` : `${minutes}${tr ? " dk" : "m"}`;
   return translate("Resets in {duration} · {date}", currentLanguage(), { duration: relative, date: absolute });
@@ -65,17 +65,29 @@ export function isPercentageUsage(usage: UsageValue): boolean {
   return usage.unit.includes("%");
 }
 
+export function formatPercent(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  const n = Math.max(0, Math.min(value, 100));
+  const tr = currentLanguage() === "tr";
+  if (n > 0 && n < 1) return tr ? "<%1" : "<1%";
+  if (n > 99 && n < 100) return tr ? ">%99" : ">99%";
+  return tr ? `%${Math.round(n)}` : `${Math.round(n)}%`;
+}
+
+export function usageLabel(usage: UsageValue): string {
+  const match = /^antigravity_(gemini|3p|claude)[-_](5h|weekly)_remaining$/i.exec(usage.metric);
+  if (match) {
+    const group = match[1].toLowerCase() === "gemini" ? "Gemini" : "Claude";
+    return `${group} · ${translate(match[2].toLowerCase() === "5h" ? "5 hours" : "Weekly")}`;
+  }
+  if (/^(codex|claude)_300m_remaining$/.test(usage.metric)) return translate("5 hours");
+  if (/^(codex|claude)_10080m_remaining$/.test(usage.metric)) return translate("Weekly");
+  return localizeValue(usage.label);
+}
+
 export function formatUsageValue(usage: UsageValue): string {
-  if (usage.value == null) return "—";
-  let val = usage.value;
-  // If reset time has passed, quota is renewed back to 100%
-  if (usage.resetAt && Math.floor(Date.now() / 1000) >= usage.resetAt && isPercentageUsage(usage) && val <= 0) {
-    val = 100;
-  }
-  if (isPercentageUsage(usage)) {
-    if (val > 0 && val < 1) return "<1%";
-    return `${Math.round(val)}%`;
-  }
+  if (usage.value == null || !Number.isFinite(usage.value)) return "—";
+  if (isPercentageUsage(usage)) return formatPercent(usage.value);
   if (usage.unit.toUpperCase() === "USD") {
     return new Intl.NumberFormat(currentLanguage() === "tr" ? "tr-TR" : "en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 }).format(usage.value);
   }
@@ -85,11 +97,8 @@ export function formatUsageValue(usage: UsageValue): string {
 
 export function usageProgress(usage: UsageValue): number | null {
   if (usage.value == null || usage.maxValue == null || usage.maxValue <= 0) return null;
-  let val = usage.value;
-  if (usage.resetAt && Math.floor(Date.now() / 1000) >= usage.resetAt && isPercentageUsage(usage) && val <= 0) {
-    val = 100;
-  }
-  return Math.min(100, Math.max(0, val / usage.maxValue * 100));
+  if (!Number.isFinite(usage.value) || !Number.isFinite(usage.maxValue)) return null;
+  return Math.min(100, Math.max(0, usage.value / usage.maxValue * 100));
 }
 
 export function usageTiming(usage: UsageValue): string {
@@ -104,12 +113,12 @@ export function usageTiming(usage: UsageValue): string {
 export function shortResetTime(epochSeconds: number | null): string {
   if (!epochSeconds) return "";
   const seconds = epochSeconds - Math.floor(Date.now() / 1000);
-  if (seconds <= 0) return currentLanguage() === "tr" ? "Yenilendi" : "Reset";
+  if (seconds <= 0) return translate("Pending");
   const tr = currentLanguage() === "tr";
   const days = Math.floor(seconds / 86400);
   if (days > 0) return `${days}${tr ? "g" : "d"} ${Math.floor((seconds % 86400) / 3600)}${tr ? "sa" : "h"}`;
   const hours = Math.floor(seconds / 3600);
-  const minutes = Math.max(1, Math.floor((seconds % 3600) / 60));
+  const minutes = Math.max(hours ? 0 : 1, Math.floor((seconds % 3600) / 60));
   if (hours > 0) return `${hours}${tr ? "sa" : "h"} ${minutes}${tr ? "dk" : "m"}`;
   return `${minutes}${tr ? "dk" : "m"}`;
 }

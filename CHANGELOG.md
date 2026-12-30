@@ -3,6 +3,26 @@
 All public releases are listed here. Version numbers follow the app's package,
 Rust crate, and Tauri bundle versions together.
 
+## [0.2.10] - 2026-12-30
+
+- Label the Antigravity third-party quota as Claude in all views. Stop advertising
+  retired GPT defaults while keeping explicit client mappings and Codex accounts.
+
+## [0.2.9] - 2026-12-30
+
+- Compare remaining five-hour and weekly quotas by model group in cards and lists.
+- Retire Argon from quota readings and keep historical data intact.
+- Show reported values without assuming a full refill after a reset.
+
+## [0.2.8] - 2026-12-30
+
+- Read the running Antigravity account and quota when the local server only
+  advertises an HTTP port. A timed-out restart now reports a failed switch.
+- Show account errors in the app, including a shortcut to Windows Credential
+  Manager if it cannot store the sign-in. Wait for confirmation before acting.
+- Keep the selected account stable across background refreshes and speed up
+  history queries on large local databases.
+
 ## [0.2.7] - 2026-12-27
 
 - Token counts from Claude and Codex session logs read only the lines added

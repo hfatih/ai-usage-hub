@@ -189,17 +189,22 @@ mod system_cred {
         let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
         unsafe {
             let res = CredReadW(target_wide.as_ptr(), 1, 0, &mut cred_ptr);
-            if res == 0 || cred_ptr.is_null() {
-                return Ok(None);
+            if res == 0 {
+                let err = std::io::Error::last_os_error();
+                return if err.raw_os_error() == Some(1168) { Ok(None) } else { Err(err.to_string()) };
+            }
+            if cred_ptr.is_null() {
+                return Err("Windows returned an empty credential pointer.".into());
             }
             let cred = &*cred_ptr;
-            let blob = std::slice::from_raw_parts(
-                cred.credential_blob,
-                cred.credential_blob_size as usize,
-            );
-            let content = String::from_utf8_lossy(blob).to_string();
+            let content = if cred.credential_blob_size == 0 {
+                Ok(String::new())
+            } else {
+                let blob = std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize);
+                String::from_utf8(blob.to_vec()).map_err(|_| "Invalid Antigravity credential encoding.".to_string())
+            };
             CredFree(cred_ptr as *mut std::ffi::c_void);
-            Ok(Some(content))
+            content.map(Some)
         }
     }
 
@@ -252,7 +257,12 @@ mod system_cred {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
-            let _ = CredDeleteW(target_wide.as_ptr(), 1, 0);
+            if CredDeleteW(target_wide.as_ptr(), 1, 0) == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(1168) {
+                    return Err(err.to_string());
+                }
+            }
         }
         Ok(())
     }
@@ -337,7 +347,7 @@ fn load_sign_in(vault: &impl Vault, flag: &std::path::Path) -> Result<Option<Key
     let raw = vault
         .read(target)
         .map_err(|e| HubError::Operation(format!("Credential read failed: {}", e)))?;
-    let Some(content) = raw else {
+    let Some(content) = raw.filter(|content| !content.trim().is_empty()) else {
         return Ok(None);
     };
     let mut payload: KeyringPayload = serde_json::from_str(&content)
@@ -384,20 +394,31 @@ fn store_sign_in(vault: &impl Vault, flag: &std::path::Path, payload: &KeyringPa
     } else {
         (LEGACY_SLOT, UNIFIED_SLOT)
     };
-    let was_unified = flag.is_file();
     let displaced = vault.read(other_target).map_err(failed)?;
-    set_unified_flag(flag, payload.is_unified())?;
+    // Keep the selector unchanged until the new sign-in has actually been accepted.
+    let original = vault.read(target).map_err(failed)?;
     if displaced.is_some() {
         vault.delete(other_target).map_err(failed)?;
     }
-    if let Err(error) = vault.write(target, user, json.as_bytes()) {
-        if let Some(raw) = displaced {
-            if let Err(restore) = vault.write(other_target, other_user, raw.as_bytes()) {
-                tracing::error!(%restore, "previous Antigravity sign-in could not be restored");
+    let result = vault.write(target, user, json.as_bytes()).map_err(failed).and_then(|_| {
+        set_unified_flag(flag, payload.is_unified()).map_err(|error| {
+            let undo = match original {
+                Some(raw) => vault.write(target, user, raw.as_bytes()),
+                None => vault.delete(target),
+            };
+            match undo {
+                Ok(()) => error,
+                Err(restore) => failed(format!("{error}. Could not undo credential write: {restore}")),
             }
+        })
+    });
+    if let Err(error) = result {
+        if let Some(raw) = displaced {
+            vault.write(other_target, other_user, raw.as_bytes()).map_err(|restore| {
+                failed(format!("{error}. Could not restore the previous sign-in: {restore}"))
+            })?;
         }
-        set_unified_flag(flag, was_unified)?;
-        return Err(failed(error));
+        return Err(error);
     }
     Ok(())
 }
@@ -1048,18 +1069,11 @@ fn import_entry(entry: &serde_json::Value) -> Result<AntigravityAccount> {
 /// network calls, so the rest of the app stays responsive while Google is slow.
 pub fn refresh_all_accounts(database: &Mutex<Database>) -> Result<Vec<AntigravityAccount>> {
     let accounts = lock(database)?.antigravity_accounts()?;
-    let mut updated = Vec::new();
     let now = Utc::now().timestamp();
 
     for mut acc in accounts {
-        if !crate::google_control::native_account_enabled(&lock(database)?.connection, &acc.id)
+        if acc.refresh_token.is_empty() || !crate::google_control::native_account_enabled(&lock(database)?.connection, &acc.id)
             .map_err(HubError::Operation)? {
-            updated.push(acc);
-            continue;
-        }
-        // Accounts seen only through the live session have no token to ask Google with.
-        if acc.refresh_token.is_empty() {
-            updated.push(acc);
             continue;
         }
         if acc.expiry_timestamp <= now + 60 {
@@ -1094,12 +1108,11 @@ pub fn refresh_all_accounts(database: &Mutex<Database>) -> Result<Vec<Antigravit
         }
 
         // Not a plain save: the account may have been deleted while Google was answering.
-        if lock(database)?.update_antigravity_account(&acc).unwrap_or(false) {
-            updated.push(acc);
-        }
+        lock(database)?.update_antigravity_account(&acc)?;
     }
 
-    Ok(updated)
+    // A switch may have completed while the other accounts were refreshing.
+    lock(database)?.antigravity_accounts()
 }
 
 /// Clears a `rate_limited` flag once the quota window that caused it has rolled over, so an
@@ -1303,12 +1316,37 @@ pub fn detect_active_antigravity_session() -> AntigravityLiveSession {
     }
 }
 
+// Serializes manual/automatic switches and credential writes. A live read started before
+// a switch must be repeated before it can move the active badge.
+static SESSION_REVISION: Mutex<u64> = Mutex::new(0);
+
+fn session_revision() -> Result<MutexGuard<'static, u64>> {
+    SESSION_REVISION.lock().map_err(|_| HubError::Operation("Antigravity session lock unavailable.".into()))
+}
+
+pub(crate) fn save_renewed_sign_in(previous: &KeyringPayload, token: &KeyringTokenDetails) {
+    let Ok(_guard) = SESSION_REVISION.try_lock() else { return };
+    if read_system_antigravity_credential().ok().flatten().is_some_and(|current|
+        !current.is_unified() && current.token.refresh_token == previous.token.refresh_token
+            && current.token.access_token == previous.token.access_token
+    ) {
+        let _ = write_system_antigravity_credential(&KeyringPayload { token: token.clone(), ..previous.clone() });
+    }
+}
+
 /// Synchronizes the active detected Antigravity session with the database pool.
 /// Sets `is_current = true` on the verified account, `is_current = false` on others,
 /// and auto-imports new accounts so they appear immediately. Detection talks to the
 /// language server and Google, so the database lock is only taken afterwards.
 pub fn sync_antigravity_active_session(database: &Mutex<Database>) -> Result<AntigravityLiveSession> {
-    let session = detect_active_antigravity_session();
+    let (session, _guard) = loop {
+        let started = *session_revision()?;
+        let session = detect_active_antigravity_session();
+        let guard = session_revision()?;
+        if *guard == started {
+            break (session, guard);
+        }
+    };
     let Some(ref email) = session.email else {
         return Ok(session);
     };
@@ -1341,14 +1379,14 @@ pub fn sync_antigravity_active_session(database: &Mutex<Database>) -> Result<Ant
                 acc.is_current = false;
             }
             if changed {
-                let _ = db.save_antigravity_account(&acc);
+                db.save_antigravity_account(&acc)?;
             }
         }
     }
 
     if !found {
         // Auto-capture credentials from system if available
-        let captured = capture_current_account(database).is_ok_and(|cap| cap.email.to_lowercase() == email_lower);
+        let captured = capture_locked(database).is_ok_and(|cap| cap.email.to_lowercase() == email_lower);
         if !captured {
             // No sign-in token for this account yet: it is listed, but cannot be switched to
             // until it is captured or signed in through the hub.
@@ -1369,19 +1407,22 @@ pub fn sync_antigravity_active_session(database: &Mutex<Database>) -> Result<Ant
                 proxy_url: None,
                 tier: None,
             };
-            let _ = lock(database)?.save_antigravity_account(&new_acc);
+            lock(database)?.save_antigravity_account(&new_acc)?;
         }
     }
 
-    let _ = lock(database)?.set_current_antigravity_account(&target_id);
+    lock(database)?.set_current_antigravity_account(&target_id)?;
     Ok(session)
 }
 
 /// Scans local credentials and live sessions to discover or update accounts
 pub fn scan_local_accounts(database: &Mutex<Database>) -> Result<Vec<AntigravityAccount>> {
     // Capture first so the live sync that follows has the final say on which account is current.
-    let _ = capture_current_account(database);
-    let _ = sync_antigravity_active_session(database);
+    let captured = capture_current_account(database);
+    let session = sync_antigravity_active_session(database)?;
+    if session.email.is_none() {
+        captured?;
+    }
     lock(database)?.antigravity_accounts()
 }
 
@@ -1494,23 +1535,16 @@ pub fn quota_details_from_usage(usage: &[UsageValue]) -> (Option<f64>, Antigravi
     for row in usage {
         let Some(value) = row.value else { continue };
         let metric = row.metric.to_ascii_lowercase();
-        if metric.contains("argon") {
-            // Gemini 4 Argon has its own weekly allowance (bucket `gemini-argon-wtu-weekly`).
-            if metric.contains("weekly") {
-                details.argon_weekly = Some(value);
-                details.argon_weekly_reset_at = row.reset_at;
-                details.argon_read_at = Some(row.retrieved_at);
-            }
-        } else if metric.contains("gemini-5h") || metric.contains("gemini_5h") {
+        if metric.contains("gemini-5h") || metric.contains("gemini_5h") {
             details.gemini_5h = Some(value);
             details.gemini_reset_at = row.reset_at;
         } else if metric.contains("gemini-weekly") || metric.contains("gemini_weekly") {
             details.gemini_weekly = Some(value);
             details.gemini_weekly_reset_at = row.reset_at;
-        } else if metric.contains("3p-5h") || metric.contains("claude-5h") || metric.contains("3p_5h") {
+        } else if metric.contains("3p-5h") || metric.contains("claude-5h") || metric.contains("3p_5h") || metric.contains("claude_5h") {
             details.claude_5h = Some(value);
             details.claude_reset_at = row.reset_at;
-        } else if metric.contains("3p-weekly") || metric.contains("claude-weekly") || metric.contains("3p_weekly") {
+        } else if metric.contains("3p-weekly") || metric.contains("claude-weekly") || metric.contains("3p_weekly") || metric.contains("claude_weekly") {
             details.claude_weekly = Some(value);
             details.claude_weekly_reset_at = row.reset_at;
         }
@@ -1540,6 +1574,19 @@ pub fn fetch_google_usage_buckets(access_token: &str, project_id: Option<&str>, 
         .unwrap_or_default()
 }
 
+pub(crate) fn retired_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.contains("argon") || id.starts_with("gpt")
+}
+
+pub(crate) fn quota_group_label<'a>(id: &str, reported: &'a str) -> &'a str {
+    if id.starts_with("3p-") || id.starts_with("3p_") || id.starts_with("claude-") || id.starts_with("claude_") {
+        "Claude"
+    } else {
+        reported
+    }
+}
+
 fn usage_from_quota_response(summary: CloudCodeQuotaResponse, now: i64) -> Vec<UsageValue> {
     let mut values = Vec::new();
     for group in summary.groups.unwrap_or_default() {
@@ -1553,14 +1600,14 @@ fn usage_from_quota_response(summary: CloudCodeQuotaResponse, now: i64) -> Vec<U
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.timestamp());
 
-            let mut frac = bucket.remaining_fraction.unwrap_or(1.0);
-            if reset_at.is_some_and(|reset_ts| now >= reset_ts) {
-                frac = 1.0; // Reset time has passed; quota restored
+            let Some(frac) = bucket.remaining_fraction else { continue };
+            if retired_model(&bucket_id) {
+                continue;
             }
 
             values.push(UsageValue {
                 metric: format!("antigravity_{}_remaining", bucket_id),
-                label: format!("{} · {}", group_name, display_name),
+                label: format!("{} · {}", quota_group_label(&bucket_id, &group_name), display_name),
                 value: Some((frac * 100.0).clamp(0.0, 100.0)),
                 max_value: Some(100.0),
                 unit: "% remaining".into(),
@@ -1587,7 +1634,7 @@ fn is_antigravity_sidecar(command_line: &str) -> bool {
 /// with the new account without closing the editor window. The new server starts its own sidecars
 /// and the old ones do not notice that theirs is gone, so they are ended too, along with any left
 /// by an earlier switch. Returns the number of language servers stopped.
-pub fn kill_antigravity_language_servers() -> usize {
+pub fn kill_antigravity_language_servers() -> Result<usize> {
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -1611,10 +1658,14 @@ pub fn kill_antigravity_language_servers() -> usize {
             || process.cmd().iter().any(|c| c.to_string_lossy().to_ascii_lowercase().contains("antigravity"));
 
         if is_ls && is_antigravity {
-            if process.kill() {
-                killed += 1;
+            if !process.kill() {
+                return Err(HubError::Operation("Could not restart the Antigravity language server.".into()));
             }
+            killed += 1;
         }
+    }
+    if killed == 0 {
+        return Ok(0);
     }
     // After the servers, which would restart a sidecar that ends.
     for process in system.processes().values() {
@@ -1623,13 +1674,18 @@ pub fn kill_antigravity_language_servers() -> usize {
             process.kill();
         }
     }
-    killed
+    Ok(killed)
 }
 
 /// Capture current account from the OS credential store, UserInfo, and Google CloudCode APIs.
 /// Refuses unified sessions (Antigravity 2.40+): the hub cannot renew their token, and saving it
 /// would replace a working one in the pool.
 pub fn capture_current_account(database: &Mutex<Database>) -> Result<AntigravityAccount> {
+    let _guard = session_revision()?;
+    capture_locked(database)
+}
+
+fn capture_locked(database: &Mutex<Database>) -> Result<AntigravityAccount> {
     let cred = read_system_antigravity_credential()?
         .ok_or_else(|| HubError::Operation("No Antigravity sign-in found on this computer. Please sign in to Antigravity first.".into()))?;
     if cred.is_unified() {
@@ -1639,7 +1695,7 @@ pub fn capture_current_account(database: &Mutex<Database>) -> Result<Antigravity
     let now = Utc::now().timestamp();
     let mut details = cred.token.clone();
 
-    let expiry_ts = DateTime::parse_from_rfc3339(&details.expiry)
+    let mut expiry_ts = DateTime::parse_from_rfc3339(&details.expiry)
         .map(|dt| dt.timestamp())
         .unwrap_or(now + 3600);
 
@@ -1648,6 +1704,8 @@ pub fn capture_current_account(database: &Mutex<Database>) -> Result<Antigravity
     // Check if token is expired or expiring within 60s
     if now >= expiry_ts - 60 {
         if let Ok(token_resp) = refresh_google_oauth_token(&details.refresh_token, None) {
+            expiry_ts = now + token_resp.expires_in;
+            details.expiry = DateTime::from_timestamp(expiry_ts, 0).unwrap_or_else(Utc::now).to_rfc3339();
             access_token = token_resp.access_token.clone();
             details.access_token = token_resp.access_token;
             if let Some(ref rt) = token_resp.refresh_token {
@@ -1727,16 +1785,37 @@ pub fn capture_current_account(database: &Mutex<Database>) -> Result<Antigravity
     Ok(account)
 }
 
-/// Polls the language server until it reports a signed-in account again after a restart.
-fn wait_for_live_email(timeout: Duration) -> Option<String> {
-    let started = std::time::Instant::now();
-    while started.elapsed() < timeout {
-        std::thread::sleep(Duration::from_secs(1));
-        if let Some(email) = crate::providers::google::live_account_email() {
-            return Some(email);
+// The unified flag may exist without a corresponding entry (for example after a full
+// Windows vault rejected a sign-in). Keep even an opaque legacy entry for rollback.
+fn restore_missing_sign_in(vault: &impl Vault, flag: &std::path::Path, was_unified: bool, legacy: Option<String>) -> Result<()> {
+    let restored = match legacy {
+        Some(raw) => vault.write(LEGACY_SLOT.0, LEGACY_SLOT.1, raw.as_bytes()),
+        None => vault.delete(LEGACY_SLOT.0),
+    };
+    set_unified_flag(flag, was_unified)?;
+    restored.map_err(HubError::Operation)
+}
+
+/// A restarted server can briefly report the previous account during initialization.
+fn verify_switch(expected: &str, attempts: usize, mut poll: impl FnMut() -> Option<String>) -> Result<()> {
+    let mut answered = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    for _ in 0..attempts {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        if let Some(email) = poll() {
+            if email.eq_ignore_ascii_case(expected) {
+                return Ok(());
+            }
+            answered = true;
         }
     }
-    None
+    Err(HubError::Operation(if answered {
+        "Antigravity still reports a different account. Check the active account and try again."
+    } else {
+        "Could not verify the new Antigravity session. Restart Antigravity and sync the session."
+    }.into()))
 }
 
 /// Switches Antigravity to a pooled account: writes its token to the OS credential store and
@@ -1747,7 +1826,10 @@ fn wait_for_live_email(timeout: Duration) -> Option<String> {
 /// which account it reports; if it is still the old one, the previous credential is restored
 /// and an error is returned. Can block for up to ~15 s; the database lock is not held meanwhile.
 pub fn switch_to_account(database: &Mutex<Database>, account_id: &str) -> Result<AntigravityAccount> {
-    tracing::info!(account_id, "switch: requested");
+    let mut revision = SESSION_REVISION.try_lock()
+        .map_err(|_| HubError::Operation("An Antigravity account operation is already in progress.".into()))?;
+    *revision += 1;
+    tracing::info!("switch: requested");
     if !crate::google_control::native_account_enabled(&lock(database)?.connection, account_id)
         .map_err(HubError::Operation)? {
         return Err(HubError::Operation("Enable this account in the Google control center before switching.".into()));
@@ -1794,7 +1876,14 @@ pub fn switch_to_account(database: &Mutex<Database>, account_id: &str) -> Result
         .unwrap_or_else(Utc::now)
         .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
 
-    let previous = read_system_antigravity_credential().ok().flatten();
+    let previous = read_system_antigravity_credential()?;
+    let flag = unified_flag_path()?;
+    let was_unified = flag.is_file();
+    let legacy = if previous.is_none() {
+        SystemVault.read(LEGACY_SLOT.0).map_err(HubError::Operation)?
+    } else {
+        None
+    };
     let payload = KeyringPayload {
         token: KeyringTokenDetails {
             access_token: account.access_token.clone(),
@@ -1813,41 +1902,39 @@ pub fn switch_to_account(database: &Mutex<Database>, account_id: &str) -> Result
 
     // 1. Write the sign-in where Antigravity reads it
     let started = std::time::Instant::now();
-    write_system_antigravity_credential(&payload)?;
-    tracing::info!(account = %account.email, "switch: sign-in written");
+    write_system_antigravity_credential(&payload).inspect_err(|error| {
+        tracing::warn!(%error, "switch: sign-in write failed");
+    })?;
+    tracing::info!("switch: sign-in written");
 
-    // 2. Hot switch: kill running language server so Antigravity picks up new account
-    let killed = kill_antigravity_language_servers();
-    tracing::info!(killed, "switch: language server stopped");
-
-    // 3. Verify the IDE really came back as the new account
-    let mut outcome = "Antigravity was not running; the account applies on its next start.".to_string();
-    if killed > 0 {
-        let live = wait_for_live_email(Duration::from_secs(15));
-        tracing::info!(live = ?live, elapsed_ms = started.elapsed().as_millis() as u64, "switch: language server answered");
-        match live {
-            Some(live_email) if !live_email.eq_ignore_ascii_case(&account.email) => {
-                if let Some(previous) = &previous {
-                    let _ = write_system_antigravity_credential(previous);
-                }
-                return Err(HubError::Operation(format!(
-                    "Antigravity is still signed in as {live_email}, so the switch to {} did not take effect and the previous credential was restored. Sign out inside Antigravity, then switch again.",
-                    account.email
-                )));
-            }
-            Some(_) => outcome = format!("Language server restarted ({killed} process(es)) and reports the new account."),
-            None => outcome = "The language server did not come back within 15 seconds; restart Antigravity to finish the switch.".into(),
+    // 2. A closed IDE picks up the saved account on next start. A running one must confirm it.
+    let restarted = kill_antigravity_language_servers().and_then(|killed| {
+        if killed > 0 {
+            verify_switch(&account.email, 15, || {
+                std::thread::sleep(Duration::from_secs(1));
+                crate::providers::google::live_account_email()
+            })?;
         }
-    }
+        Ok(killed)
+    });
+    let outcome = match restarted {
+        Ok(0) => "Antigravity was not running; the account applies on its next start.",
+        Ok(_) => "The restarted language server confirmed the new account.",
+        Err(error) => {
+            let rollback = match &previous {
+                Some(previous) => write_system_antigravity_credential(previous),
+                None => restore_missing_sign_in(&SystemVault, &flag, was_unified, legacy),
+            };
+            rollback.map_err(|restore|
+                HubError::Operation(format!("{error}. Could not restore the previous sign-in: {restore}")))?;
+            return Err(error);
+        }
+    };
 
-    // 4. Update database state and refresh quota
+    // 3. Quota is refreshed by the live sync; an external Google call must not delay the button.
     account.is_current = true;
     account.last_used = now;
-    if let Some((q, details)) = fetch_google_quota_summary(&account.access_token, account.project_id.as_deref(), account.proxy_url.as_deref()) {
-        account.quota_remaining_percent = Some(q);
-        account.quota_details = Some(details);
-    }
-    tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "switch: quota fetched, waiting for database");
+    tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "switch: waiting for database");
     let db = lock(database)?;
     if !db.update_antigravity_account(&account)? {
         return Err(HubError::Operation(format!(
@@ -1857,12 +1944,12 @@ pub fn switch_to_account(database: &Mutex<Database>, account_id: &str) -> Result
     }
     db.set_current_antigravity_account(&account.id)?;
 
-    // 5. Record activity event
+    // 4. Record activity event
     db.record_activity_event(
         "antigravity_switch",
         None, // `account_id` references `accounts`; pool ids live in `antigravity_accounts`.
         &format!("Switched Antigravity to {}", account.email),
-        Some(&outcome),
+        Some(outcome),
         Severity::Success,
         now,
     )?;
@@ -1944,7 +2031,7 @@ pub fn check_and_auto_switch(state: &HubState) -> Result<Option<AntigravityAccou
 
     let threshold = settings.antigravity_switch_threshold as f64;
     let is_depleted = live_min_quota.is_some_and(|q| q <= threshold);
-    let is_rate_limited = current.is_some_and(|c| c.status == "rate_limited");
+    let is_rate_limited = settings.antigravity_switch_on_rate_limit && current.is_some_and(|c| c.status == "rate_limited");
     let is_forbidden = current.is_some_and(|c| c.status == "forbidden");
 
     if !is_depleted && !is_rate_limited && !is_forbidden {
@@ -2123,6 +2210,21 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_unified_entry_can_roll_back_without_losing_the_legacy_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("antigravity-unified-session");
+        std::fs::write(&flag, "").unwrap();
+        let vault = SmallVault { capacity: 1024, entries: Default::default() };
+        vault.write(LEGACY_SLOT.0, LEGACY_SLOT.1, b"old").unwrap();
+        let original = vault.read(LEGACY_SLOT.0).unwrap();
+        assert!(load_sign_in(&vault, &flag).unwrap().is_none());
+        store_sign_in(&vault, &flag, &pool_sign_in(&KeyringPayload::default())).unwrap();
+        restore_missing_sign_in(&vault, &flag, true, original).unwrap();
+        assert!(flag.is_file());
+        assert_eq!(vault.read(LEGACY_SLOT.0).unwrap().as_deref(), Some("old"));
+    }
+
+    #[test]
     fn a_failed_write_keeps_the_current_sign_in() {
         let directory = tempfile::tempdir().unwrap();
         let flag = directory.path().join("antigravity-unified-session");
@@ -2194,23 +2296,20 @@ mod tests {
     }
 
     #[test]
-    fn argon_bucket_fills_its_own_fields_and_survives_a_google_refresh() {
-        let row = |metric: &str, value: f64, reset: i64| UsageValue {
-            metric: metric.into(), label: String::new(), value: Some(value), max_value: Some(100.0),
-            unit: "% remaining".into(), source: UsageSource::LocalApplication, confidence: Confidence::High,
-            retrieved_at: 50, reset_at: Some(reset),
-        };
-        let (_, live) = quota_details_from_usage(&[
-            row("antigravity_gemini-weekly_remaining", 80.0, 1),
-            row("antigravity_gemini-argon-wtu-weekly_remaining", 0.0, 99),
-        ]);
-        assert_eq!(live.gemini_weekly, Some(80.0), "the Argon bucket must not overwrite Gemini weekly");
-        assert_eq!((live.argon_weekly, live.argon_weekly_reset_at, live.argon_read_at), (Some(0.0), Some(99), Some(50)));
-
-        let (_, mut from_google) = quota_details_from_usage(&[row("antigravity_gemini-5h_remaining", 100.0, 2)]);
-        from_google.keep_argon_from(Some(&live));
-        assert_eq!(from_google.argon_weekly, Some(0.0));
-        assert_eq!(from_google.gemini_5h, Some(100.0));
+    fn only_reported_current_buckets_reach_the_pool() {
+        let response = serde_json::from_value(serde_json::json!({
+            "groups": [{"buckets": [
+                {"bucketId":"gemini-weekly", "remainingFraction":0.8},
+                {"bucketId":"gemini-argon-wtu-weekly", "remainingFraction":0.9},
+                {"bucketId":"gpt-oss-5h", "remainingFraction":0.6},
+                {"bucketId":"3p-5h"}
+            ]}]
+        })).unwrap();
+        let rows = usage_from_quota_response(response, 50);
+        assert_eq!(rows.len(), 1);
+        let (average, details) = quota_details_from_usage(&rows);
+        assert_eq!(average, None);
+        assert_eq!(details.gemini_weekly, Some(80.0));
     }
 
     #[test]
@@ -2310,9 +2409,11 @@ mod tests {
         assert_eq!(details.gemini_weekly_reset_at, Some(1_893_801_600));
         assert_eq!(details.claude_weekly_reset_at, None);
         assert_eq!(details.claude_weekly, Some(5.0));
-        // The Claude 5-hour window reset in the past, so it counts as renewed.
-        assert_eq!(details.claude_5h, Some(100.0));
-        assert_eq!(representative, Some(62.5));
+        assert!(rows.iter().all(|row| !row.label.contains("GPT")));
+        assert!(rows.iter().any(|row| row.label.starts_with("Claude · ")));
+        // An elapsed reset time is not evidence of a refill.
+        assert_eq!(details.claude_5h, Some(0.0));
+        assert_eq!(representative, Some(12.5));
         assert_eq!(quota_details_from_usage(&[]).0, None);
     }
 
@@ -2359,6 +2460,14 @@ mod tests {
 
         let mut forbidden = pooled("forbidden", 0, None);
         assert!(!heal_if_reset(&mut forbidden, i64::MAX));
+    }
+
+    #[test]
+    fn a_switch_needs_the_requested_identity_even_after_a_slow_restart() {
+        let mut replies = [Some("old@example.com"), None, Some("NEW@example.com")].into_iter();
+        assert!(verify_switch("new@example.com", 3, || replies.next().flatten().map(str::to_owned)).is_ok());
+        assert!(verify_switch("new@example.com", 2, || None).is_err());
+        assert!(verify_switch("new@example.com", 2, || Some("old@example.com".into())).is_err());
     }
 
     #[test]

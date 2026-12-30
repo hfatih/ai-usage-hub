@@ -6,7 +6,7 @@ import { ProviderCard } from "../components/ProviderCard";
 import { api } from "../lib/ipc";
 import { localizeValue, useTranslation } from "../i18n";
 import { byProviderOrder, PROVIDER_INITIALS } from "../lib/providers";
-import { formatDuration, formatUsageValue, relativeTime } from "../lib/format";
+import { formatDuration, formatUsageValue, relativeTime, usageLabel } from "../lib/format";
 import { useHub } from "../stores/hub";
 import { byPlatform } from "../lib/platform";
 
@@ -44,7 +44,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (page: PageId) => vo
       </section>
       <div className="section-heading"><div><span className="eyebrow">{t("Accounts")}</span><h2>{t("Saved account usage")}</h2></div><button className="text-button" onClick={() => onNavigate("accounts")}>{t("Manage accounts")} <ArrowRight size={15} /></button></div>
       <section className="dashboard-account-list">
-        {groupedAccounts.length ? groupedAccounts.map((account, index) => <Fragment key={account.id}>{groupedAccounts[index - 1]?.providerId !== account.providerId && <span className="eyebrow provider-group-title">{account.providerName}</span>}<button onClick={() => onNavigate("accounts")} className="dashboard-account-row"><span className={`provider-logo provider-logo--${account.providerId}`}>{PROVIDER_INITIALS[account.providerId] ?? account.providerName.slice(0, 1)}</span><div><strong>{account.email}</strong><small>{account.providerName} · {account.connectionStatus === "connected" ? t("Active") : t("Last known {time}", { time: relativeTime(account.lastRefresh) })}</small></div><div className="dashboard-account-metrics">{account.usage.slice(0, 4).map((usage) => <span key={usage.metric}><strong>{formatUsageValue(usage)}</strong><small>{localizeValue(usage.label, language)}</small></span>)}</div></button></Fragment>) : <div className="glass-panel empty-inline"><Users size={18} />{t("Accounts appear here after the first successful provider refresh.")}</div>}
+        {groupedAccounts.length ? groupedAccounts.map((account, index) => <Fragment key={account.id}>{groupedAccounts[index - 1]?.providerId !== account.providerId && <span className="eyebrow provider-group-title">{account.providerName}</span>}<button onClick={() => onNavigate("accounts")} className="dashboard-account-row"><span className={`provider-logo provider-logo--${account.providerId}`}>{PROVIDER_INITIALS[account.providerId] ?? account.providerName.slice(0, 1)}</span><div><strong>{account.email}</strong><small>{account.providerName} · {account.connectionStatus === "connected" ? t("Active") : t("Last known {time}", { time: relativeTime(account.lastRefresh) })}</small></div><div className="dashboard-account-metrics">{account.usage.slice(0, 4).map((usage) => <span key={usage.metric}><strong>{formatUsageValue(usage)}</strong><small>{usageLabel(usage)}</small></span>)}</div></button></Fragment>) : <div className="glass-panel empty-inline"><Users size={18} />{t("Accounts appear here after the first successful provider refresh.")}</div>}
       </section>
       <GoogleSummary onOpen={() => onNavigate("google")} />
       <div className="privacy-footer"><ShieldCheck size={15} /><span>{t("Usage fields stay empty until a documented provider source is connected.")}</span></div>

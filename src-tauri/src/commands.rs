@@ -32,7 +32,7 @@ pub fn get_activity(state: State<'_, HubState>) -> Result<Vec<ActivityEvent>> {
         .activity(100)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_accounts(state: State<'_, HubState>) -> Result<Vec<AccountSummary>> {
     state
         .database
@@ -50,7 +50,7 @@ pub fn delete_account(state: State<'_, HubState>, account_id: String) -> Result<
         .delete_account(&account_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_usage_history(state: State<'_, HubState>) -> Result<Vec<UsageHistoryPoint>> {
     state
         .database
@@ -60,7 +60,7 @@ pub fn get_usage_history(state: State<'_, HubState>) -> Result<Vec<UsageHistoryP
 }
 
 /// Readings of the last `hours` (default 24, at most a week) for the Usage page's trend lines.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_usage_trends(state: State<'_, HubState>, hours: Option<i64>) -> Result<Vec<UsageTrend>> {
     let hours = hours.unwrap_or(24).clamp(1, 24 * 7);
     state
@@ -249,9 +249,7 @@ fn spawn_hidden(executable: &Path, arguments: &[String]) -> Result<()> {
 
 #[tauri::command(async)]
 pub fn get_antigravity_accounts(state: State<'_, HubState>) -> Result<Vec<AntigravityAccount>> {
-    // Local and quick: the live session sync. Google quota for the other accounts is pulled by
-    // refresh_all_antigravity_accounts, so opening the page never waits on the network.
-    let _ = crate::antigravity::sync_antigravity_active_session(&state.database);
+    // Read the pool only. get_antigravity_live_session already performs the live sync.
     state
         .database
         .lock()
@@ -326,6 +324,19 @@ pub fn install_update(app: tauri::AppHandle, expected_version: String) -> Result
     crate::updater::install(&expected_version)?;
     app.exit(0);
     Ok(())
+}
+
+/// Opens the Windows Credential Manager panel on request, without modifying any entry.
+#[tauri::command]
+pub fn open_credential_manager() -> Result<()> {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").ok_or_else(|| HubError::Operation("Missing SystemRoot".into()))?;
+        let control = Path::new(&root).join("System32").join("control.exe");
+        spawn_hidden(&control, &["/name".into(), "Microsoft.CredentialManager".into()])
+    }
+    #[cfg(not(windows))]
+    Err(HubError::Operation("Credential Manager requires Windows.".into()))
 }
 
 #[tauri::command]

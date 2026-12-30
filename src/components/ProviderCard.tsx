@@ -1,8 +1,8 @@
 import { ArrowUpRight, CircleAlert, Clock3, ExternalLink, ShieldCheck } from "lucide-react";
-import { api } from "../lib/ipc";
+import { QuotaTrack } from "./Quota";
 import { useHub } from "../stores/hub";
 import { localizeValue, useTranslation } from "../i18n";
-import { formatClock, formatDuration, formatUsageValue, relativeTime, sourceLabel, usageProgress, usageTiming } from "../lib/format";
+import { formatClock, formatDuration, formatUsageValue, isPercentageUsage, usageLabel, relativeTime, sourceLabel, usageProgress, usageTiming } from "../lib/format";
 import { PROVIDER_INITIALS } from "../lib/providers";
 import type { AppStatus, ProviderSummary } from "../types";
 
@@ -33,9 +33,9 @@ export function ProviderCard({ provider, apps }: { provider: ProviderSummary; ap
           const source = item.source;
           const percentage = usageProgress(item);
           return <div className="usage-metric" key={item.metric}>
-            <div className="usage-label"><span>{localizeValue(item.label, language)}</span><span className={`source-badge source-badge--${source}`}>{source === "official_api" || source === "official_cli" ? <ShieldCheck size={12} /> : <CircleAlert size={12} />}{sourceLabel(source)}</span></div>
-            <div className="usage-value">{formatUsageValue(item)}</div>
-            {percentage != null && <div className="usage-track"><span style={{ width: `${percentage}%` }} /></div>}
+            <div className="usage-label"><span>{usageLabel(item)}</span><span className={`source-badge source-badge--${source}`}>{source === "official_api" || source === "official_cli" ? <ShieldCheck size={12} /> : <CircleAlert size={12} />}{sourceLabel(source)}</span></div>
+            <div className="usage-value">{formatUsageValue(item)}{isPercentageUsage(item) && <small>{t("remaining")}</small>}</div>
+            {percentage != null && <QuotaTrack percent={percentage} />}
             <div className="usage-reset"><Clock3 size={11} />{usageTiming(item)}</div>
           </div>;
         })}</div> : <div className="unavailable-value">{t("Unavailable")} <small>{provider.error ? localizeValue(provider.error, language) : t(provider.id === "openai" ? "Open Codex and sign in to read subscription usage" : provider.id === "anthropic" ? "Open Claude Desktop and sign in to refresh the shared Desktop / Code quota." : provider.id === "grok" && provider.connectionStatus === "connected" ? "Key accepted. xAI reports no balance for a regular API key." : ["kimi", "grok", "deepseek"].includes(provider.id) ? "Add an API key in Integrations to connect" : "No supported usage source connected")}</small></div>}

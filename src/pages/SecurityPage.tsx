@@ -1,5 +1,6 @@
 import { ArrowRightLeft, Database, FileJson, FileKey2, HardDrive, KeyRound, Server, ShieldCheck, Trash2 } from "lucide-react";
 import { localizeValue, useTranslation } from "../i18n";
+import { confirmAction } from "../lib/ipc";
 import { useHub } from "../stores/hub";
 import { byPlatform } from "../lib/platform";
 
@@ -9,7 +10,7 @@ export function SecurityPage() {
   if (!security) return null;
   const storesTokens = security.storedSecretCount > 0;
   async function clear() {
-    if (!window.confirm(t("Delete all local usage samples and usage alerts? Account records will be kept."))) return;
+    if (!await confirmAction(t("Delete all local usage samples and usage alerts? Account records will be kept."))) return;
     await clearUsageHistory();
   }
   const notes = [

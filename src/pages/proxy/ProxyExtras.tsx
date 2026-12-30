@@ -1,7 +1,7 @@
 import { Check, Copy, PlugZap, ShieldAlert, SlidersHorizontal, Terminal } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "../../i18n";
-import { api } from "../../lib/ipc";
+import { api, confirmAction } from "../../lib/ipc";
 import { useHub } from "../../stores/hub";
 import type { CliConfigStatus } from "../../types";
 
@@ -161,7 +161,7 @@ export function QuickConnectCard() {
       setError(null);
       if (status[tool]) {
         setStatus(await api.removeCliConfig(tool));
-      } else if (window.confirm(t("Write the proxy address and key into {file}? {name} will then send every request through AI Usage Hub. The original file is kept next to it as .hub-backup.", { file, name }))) {
+      } else if (await confirmAction(t("Write the proxy address and key into {file}? {name} will then send every request through AI Usage Hub. The original file is kept next to it as .hub-backup.", { file, name }))) {
         setStatus(await api.applyCliConfig(tool));
       }
     } catch (reason) {

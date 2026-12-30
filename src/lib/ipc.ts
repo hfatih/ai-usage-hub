@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { version } from "../../package.json";
-import { open } from "@tauri-apps/plugin-dialog";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type { AccountSummary, ActivityEvent, AntigravityAccount, AntigravityLiveSession, AppSettings, CliConfigStatus, DashboardSnapshot, ProxyModel, ProxyStatus, SecurityStatus, UsageHistoryPoint, UsageTrend } from "../types";
 import { developmentAccounts, developmentAntigravityAccounts, developmentSecurity, developmentSettings, developmentSnapshot, developmentUsageHistory } from "./mock";
 import { isMac } from "./platform";
@@ -12,6 +12,16 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   return invoke<T>(command, args);
 }
 
+// The desktop dialog is asynchronous. Never treat its Promise as consent.
+export async function confirmAction(message: string): Promise<boolean> {
+  try {
+    return inTauri() ? await confirm(message, { title: "AI Usage Hub", kind: "warning" }) : window.confirm(message);
+  } catch (error) {
+    window.alert(String(error));
+    return false;
+  }
+}
+
 export interface UpdateInfo {
   currentVersion: string;
   latestVersion: string;
@@ -20,7 +30,18 @@ export interface UpdateInfo {
   canInstall: boolean;
 }
 
+let previewPool = developmentAntigravityAccounts;
+function previewSession(): AntigravityLiveSession {
+  const current = previewPool.find((account) => account.isCurrent)!;
+  return {
+    isRunning: true, email: current.email, name: current.displayName, plan: "Google AI Pro",
+    source: "LanguageServer (Mock)", port: 63251, verifiedAt: Math.floor(Date.now() / 1000),
+    quotaDetails: current.quotaDetails ?? null, quotaRemainingPercent: current.quotaRemainingPercent,
+  };
+}
+
 export const api = {
+  openCredentialManager: (): Promise<void> => call("open_credential_manager"),
   checkForUpdate: (): Promise<UpdateInfo> =>
     inTauri()
       ? call("check_for_update")
@@ -62,7 +83,7 @@ export const api = {
   setExecutable: (appId: string, executablePath: string): Promise<void> =>
     call("set_app_executable", { appId, executablePath }),
   antigravityAccounts: (): Promise<AntigravityAccount[]> =>
-    inTauri() ? call("get_antigravity_accounts") : Promise.resolve(structuredClone(developmentAntigravityAccounts)),
+    inTauri() ? call("get_antigravity_accounts") : Promise.resolve(structuredClone(previewPool)),
   captureAntigravityAccount: (): Promise<AntigravityAccount> =>
     inTauri() ? call("capture_current_antigravity_account") : Promise.resolve(developmentAntigravityAccounts[0]),
   addAntigravityAccount: (email: string, refreshToken: string): Promise<AntigravityAccount> =>
@@ -82,8 +103,12 @@ export const api = {
     }),
   deleteAntigravityAccount: (accountId: string): Promise<boolean> =>
     inTauri() ? call("delete_antigravity_account", { accountId }) : Promise.resolve(true),
-  switchAntigravityAccount: (accountId: string): Promise<AntigravityAccount> =>
-    inTauri() ? call("switch_antigravity_account", { accountId }) : Promise.resolve(developmentAntigravityAccounts[0]),
+  switchAntigravityAccount: async (accountId: string): Promise<AntigravityAccount> => {
+    if (inTauri()) return call("switch_antigravity_account", { accountId });
+    if (!previewPool.some((account) => account.id === accountId)) throw new Error("Unknown account");
+    previewPool = previewPool.map((account) => ({ ...account, isCurrent: account.id === accountId }));
+    return previewPool.find((account) => account.isCurrent)!;
+  },
   toggleAntigravityAutoSwitch: (enabled: boolean): Promise<boolean> =>
     inTauri() ? call("toggle_antigravity_auto_switch", { enabled }) : Promise.resolve(enabled),
   getAntigravityOAuthUrl: (): Promise<string> =>
@@ -97,37 +122,13 @@ export const api = {
   importAntigravityAccounts: (jsonData: string): Promise<number> =>
     inTauri() ? call("import_antigravity_accounts", { jsonData }) : Promise.resolve(0),
   refreshAllAntigravityAccounts: (): Promise<AntigravityAccount[]> =>
-    inTauri() ? call("refresh_all_antigravity_accounts") : Promise.resolve(developmentAntigravityAccounts),
+    inTauri() ? call("refresh_all_antigravity_accounts") : Promise.resolve(structuredClone(previewPool)),
   scanLocalAntigravityAccounts: (): Promise<AntigravityAccount[]> =>
-    inTauri() ? call("scan_local_antigravity_accounts") : Promise.resolve(developmentAntigravityAccounts),
+    inTauri() ? call("scan_local_antigravity_accounts") : Promise.resolve(structuredClone(previewPool)),
   getAntigravityLiveSession: (): Promise<AntigravityLiveSession> =>
-    inTauri()
-      ? call("get_antigravity_live_session")
-      : Promise.resolve({
-          isRunning: true,
-          email: "primary.dev@example.com",
-          name: "Fatih",
-          plan: "Google AI Pro",
-          source: "LanguageServer (Mock)",
-          port: 63251,
-          verifiedAt: Math.floor(Date.now() / 1000),
-          quotaDetails: null,
-          quotaRemainingPercent: 82,
-        }),
+    inTauri() ? call("get_antigravity_live_session") : Promise.resolve(previewSession()),
   syncAntigravitySession: (): Promise<AntigravityLiveSession> =>
-    inTauri()
-      ? call("sync_antigravity_session")
-      : Promise.resolve({
-          isRunning: true,
-          email: "primary.dev@example.com",
-          name: "Fatih",
-          plan: "Google AI Pro",
-          source: "LanguageServer (Mock)",
-          port: 63251,
-          verifiedAt: Math.floor(Date.now() / 1000),
-          quotaDetails: null,
-          quotaRemainingPercent: 82,
-        }),
+    inTauri() ? call("sync_antigravity_session") : Promise.resolve(previewSession()),
   proxyStatus: (): Promise<ProxyStatus> =>
     inTauri()
       ? call("get_proxy_status")

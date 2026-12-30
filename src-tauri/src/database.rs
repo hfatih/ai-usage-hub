@@ -117,6 +117,10 @@ impl Database {
                 retrieved_at INTEGER NOT NULL,
                 raw_metadata_json TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE INDEX IF NOT EXISTS usage_snapshots_account_metric
+                ON usage_snapshots(account_id, metric, retrieved_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS usage_snapshots_recent
+                ON usage_snapshots(retrieved_at DESC, id DESC);
             CREATE TABLE IF NOT EXISTS rate_limit_snapshots (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 account_id TEXT NOT NULL REFERENCES accounts(id),
@@ -524,7 +528,7 @@ impl Database {
 
     fn latest_usage(&self, account_id: &str) -> Result<Vec<UsageValue>> {
         let mut statement = self.connection.prepare(
-            "SELECT metric, COALESCE(window_type, metric), value, max_value, unit, source, confidence, retrieved_at, reset_at FROM usage_snapshots WHERE account_id = ?1 AND id IN (SELECT MAX(id) FROM usage_snapshots WHERE account_id = ?1 GROUP BY metric) ORDER BY retrieved_at DESC, metric",
+            "SELECT metric, COALESCE(window_type, metric), value, max_value, unit, source, confidence, retrieved_at, reset_at FROM usage_snapshots WHERE account_id = ?1 AND metric NOT LIKE 'antigravity%argon%' AND metric NOT LIKE 'antigravity_gpt%' AND id IN (SELECT MAX(id) FROM usage_snapshots WHERE account_id = ?1 GROUP BY metric) ORDER BY retrieved_at DESC, metric",
         )?;
         let rows = statement.query_map([account_id], usage_from_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -532,7 +536,7 @@ impl Database {
 
     pub fn usage_history(&self, limit: usize) -> Result<Vec<UsageHistoryPoint>> {
         let mut statement = self.connection.prepare(
-            "SELECT u.id, u.account_id, a.provider_id, p.display_name, a.display_name, u.metric, COALESCE(u.window_type, u.metric), u.value, u.max_value, u.unit, u.source, u.confidence, u.retrieved_at, u.reset_at FROM usage_snapshots u JOIN accounts a ON a.id = u.account_id JOIN providers p ON p.id = a.provider_id ORDER BY u.retrieved_at DESC, u.id DESC LIMIT ?1",
+            "SELECT u.id, u.account_id, a.provider_id, p.display_name, a.display_name, u.metric, COALESCE(u.window_type, u.metric), u.value, u.max_value, u.unit, u.source, u.confidence, u.retrieved_at, u.reset_at FROM usage_snapshots u JOIN accounts a ON a.id = u.account_id JOIN providers p ON p.id = a.provider_id WHERE u.metric NOT LIKE 'antigravity%argon%' AND u.metric NOT LIKE 'antigravity_gpt%' ORDER BY u.retrieved_at DESC, u.id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit as i64], |row| {
             Ok(UsageHistoryPoint {
@@ -561,7 +565,7 @@ impl Database {
     /// `max_points` per series (evenly spaced, always keeping the newest).
     pub fn usage_trends(&self, since: i64, max_points: usize) -> Result<Vec<UsageTrend>> {
         let mut statement = self.connection.prepare(
-            "SELECT account_id, metric, retrieved_at, value FROM usage_snapshots WHERE retrieved_at >= ?1 AND value IS NOT NULL ORDER BY account_id, metric, retrieved_at, id",
+            "SELECT account_id, metric, retrieved_at, value FROM usage_snapshots WHERE retrieved_at >= ?1 AND metric NOT LIKE 'antigravity%argon%' AND metric NOT LIKE 'antigravity_gpt%' AND value IS NOT NULL ORDER BY account_id, metric, retrieved_at, id",
         )?;
         let rows = statement.query_map([since], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, f64>(3)?))
@@ -759,18 +763,7 @@ impl Database {
     }
 
     pub fn save_antigravity_account(&self, account: &AntigravityAccount) -> Result<()> {
-        let mut details = account.quota_details.clone();
-        if let Some(details) = details.as_mut() {
-            // Google's quota endpoints never report Argon; keep what the app reported earlier.
-            let stored: Option<String> = self
-                .connection
-                .query_row("SELECT quota_details_json FROM antigravity_accounts WHERE id = ?1", [&account.id], |row| row.get(0))
-                .optional()?
-                .flatten();
-            let previous = stored.and_then(|raw| serde_json::from_str::<crate::models::AntigravityQuotaDetails>(&raw).ok());
-            details.keep_argon_from(previous.as_ref());
-        }
-        let details_json = details.as_ref().and_then(|d| serde_json::to_string(d).ok());
+        let details_json = account.quota_details.as_ref().and_then(|d| serde_json::to_string(d).ok());
         self.connection.execute(
             r#"
             INSERT INTO antigravity_accounts (
@@ -833,10 +826,21 @@ impl Database {
     /// Callers that read an account, spend time on the network and then write it back use this
     /// so an account deleted in the meantime is not re-created together with its tokens.
     pub fn update_antigravity_account(&self, account: &AntigravityAccount) -> Result<bool> {
-        if self.antigravity_account(&account.id)?.is_none() {
+        let Some(current) = self.antigravity_account(&account.id)? else {
             return Ok(false);
+        };
+        // A quota/proxy request can finish after a switch. Only set_current may move the badge.
+        let mut updated = account.clone();
+        updated.is_current = current.is_current;
+        updated.last_used = current.last_used.max(updated.last_used);
+        updated.proxy_url = current.proxy_url;
+        if current.expiry_timestamp > updated.expiry_timestamp {
+            updated.access_token = current.access_token;
+            updated.refresh_token = current.refresh_token;
+            updated.id_token = current.id_token;
+            updated.expiry_timestamp = current.expiry_timestamp;
         }
-        self.save_antigravity_account(account)?;
+        self.save_antigravity_account(&updated)?;
         Ok(true)
     }
 
@@ -877,9 +881,9 @@ impl Database {
     }
 
     pub fn set_current_antigravity_account(&self, id: &str) -> Result<()> {
-        self.connection.execute("UPDATE antigravity_accounts SET is_current = 0", [])?;
         self.connection.execute(
-            "UPDATE antigravity_accounts SET is_current = 1, last_used = ?2 WHERE id = ?1",
+            "UPDATE antigravity_accounts SET is_current = (id = ?1),
+             last_used = CASE WHEN id = ?1 THEN ?2 ELSE last_used END WHERE is_current = 1 OR id = ?1",
             params![id, Utc::now().timestamp()],
         )?;
         Ok(())
@@ -1171,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_switch_events_record_without_an_accounts_row_and_argon_survives_a_resave() {
+    fn pool_switch_events_and_legacy_quota_details_are_compatible() {
         use crate::models::{AntigravityAccount, AntigravityQuotaDetails, Severity};
         let database = super::Database::memory().unwrap();
         // Pool ids are not `accounts` rows; passing one trips the foreign key (the old switch bug).
@@ -1182,14 +1186,21 @@ mod tests {
             id: "antigravity:a@example.com".into(), email: "a@example.com".into(), display_name: None,
             access_token: String::new(), refresh_token: String::new(), id_token: None, project_id: None,
             expiry_timestamp: 0, status: "healthy".into(), is_current: false, last_used: 0, quota_remaining_percent: None,
-            quota_details: Some(AntigravityQuotaDetails { argon_weekly: Some(9.0), argon_read_at: Some(5), ..Default::default() }),
+            quota_details: None,
             proxy_url: None, tier: None,
         };
         database.save_antigravity_account(&account).unwrap();
+        database.connection.execute(
+            "UPDATE antigravity_accounts SET quota_details_json = ?1",
+            [r#"{"argonWeekly":9.0,"argonReadAt":5,"gemini5h":42.0}"#],
+        ).unwrap();
+        let old = database.antigravity_account(&account.id).unwrap().unwrap().quota_details.unwrap();
+        assert_eq!(old.gemini_5h, Some(42.0));
+        assert!(!serde_json::to_string(&old).unwrap().contains("argon"));
         account.quota_details = Some(AntigravityQuotaDetails { gemini_5h: Some(100.0), ..Default::default() });
         database.save_antigravity_account(&account).unwrap();
         let details = database.antigravity_account(&account.id).unwrap().unwrap().quota_details.unwrap();
-        assert_eq!((details.gemini_5h, details.argon_weekly, details.argon_read_at), (Some(100.0), Some(9.0), Some(5)));
+        assert_eq!(details.gemini_5h, Some(100.0));
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -1244,7 +1255,11 @@ mod tests {
         // A stale copy written back after the account was deleted must not bring it back.
         let mut stale = loaded.clone();
         stale.status = "rate_limited".into();
+        database.set_current_antigravity_account(&account.id).unwrap();
         assert!(database.update_antigravity_account(&stale).unwrap());
+        let refreshed = database.antigravity_account(&account.id).unwrap().unwrap();
+        assert!(refreshed.is_current);
+        assert!(refreshed.last_used > 0);
         assert!(database.delete_antigravity_account(&account.id).unwrap());
         assert!(!database.update_antigravity_account(&stale).unwrap());
         assert!(database.antigravity_accounts().unwrap().is_empty());
